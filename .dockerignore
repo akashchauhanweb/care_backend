@@ -21,3 +21,4 @@ samconfig.toml
 template.yaml
 .github/
 scripts/
+aws/

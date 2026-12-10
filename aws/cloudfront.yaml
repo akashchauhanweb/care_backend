@@ -1,0 +1,85 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  CloudFront CDN in front of the CARE SPA on GitHub Pages. Its real purpose is to
+  attach HTTP security headers that GitHub Pages cannot set (a full CSP including
+  frame-ancestors, HSTS, nosniff, Referrer-Policy). Standalone stack (care-cdn) so
+  it is NOT touched by the per-push backend deploy. Stays within the CloudFront
+  always-free tier. Deploy once:
+    aws cloudformation deploy --template-file aws/cloudfront.yaml \
+      --stack-name care-cdn --region us-east-2 --no-fail-on-empty-changeset
+
+Parameters:
+  PagesHost:
+    Type: String
+    Default: akashchauhanweb.github.io
+    Description: GitHub Pages host (the CloudFront origin).
+  PagesPath:
+    Type: String
+    Default: /care_web
+    Description: Project-pages path served as the origin root.
+  ApiOrigin:
+    Type: String
+    Default: https://1t2n6crh4a.execute-api.us-east-2.amazonaws.com
+    Description: The CARE API origin, allowed as connect-src in the CSP.
+
+Resources:
+  SecurityHeaders:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: care-security-headers
+        SecurityHeadersConfig:
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Preload: false
+            Override: true
+          ContentSecurityPolicy:
+            # Mirrors the <meta> CSP in index.html, plus frame-ancestors (header-only).
+            ContentSecurityPolicy: !Sub "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ${ApiOrigin}; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+            Override: true
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: CARE SPA - fronts GitHub Pages, adds security headers
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100   # cheapest edge set (NA + EU); stays in free tier
+        Origins:
+          - Id: pages
+            DomainName: !Ref PagesHost
+            OriginPath: !Ref PagesPath
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+        DefaultCacheBehavior:
+          TargetOriginId: pages
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # Managed-CachingOptimized. The app uses hash routing, so deep links work
+          # without custom error mappings. After a care_web deploy, invalidate "/*"
+          # to refresh (see the deploy note), or the edge serves cached HTML until TTL.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ResponseHeadersPolicyId: !Ref SecurityHeaders
+
+Outputs:
+  DistributionDomain:
+    Description: CloudFront domain for the SPA (browse https://<this>).
+    Value: !GetAtt Distribution.DomainName
+  DistributionId:
+    Description: Needed for cache invalidations after a web deploy.
+    Value: !Ref Distribution
