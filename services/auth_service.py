@@ -7,9 +7,11 @@
 - POST /auth/recovery/question  username -> that account's security question (D-039)
 - POST /auth/recovery/reset     username + answer + new password -> self-service reset
 """
+import pymysql
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
+from services.booking_service import PassengerIn
 from utilities import audit, db, security
 from utilities.rbac import CurrentUser, get_current_user
 
@@ -56,6 +58,13 @@ class RecoveryResetIn(BaseModel):
     username: str
     answer: str = Field(min_length=1)
     new_password: str = Field(min_length=8)
+
+
+class RegisterIn(PassengerIn):
+    """Self sign-up: a guest's full master-record fields (reusing the booking desk's
+    PassengerIn validation, so the CHECKs are mirrored to clean 422s) plus the password
+    they choose for themselves."""
+    password: str = Field(min_length=8)
 
 
 @router.post("/login")
@@ -116,6 +125,106 @@ def login(body: LoginIn):
         "must_change_password": row["MUST_CHANGE_PASSWORD"] == "T",
         "display_name": display_name,
         "passenger_id": passenger_id,
+    }
+
+
+@router.post("/register", status_code=201)
+def register(body: RegisterIn):
+    """Public self sign-up for a guest, so they can book without going through staff.
+
+    A returning guest (already on file from a staff booking) is matched by email and
+    simply given a login over their existing record, so their booking history carries
+    across; a brand-new guest gets a fresh passenger record. Because the guest sets
+    their own password here, the login is ready to use at once — no forced change on
+    first sign-in (MUST_CHANGE_PASSWORD='F'), unlike a staff-provisioned login. On
+    success a bearer token is returned, so the client is signed straight in.
+    """
+    email = body.email
+    # A login already exists on this email -> don't create a second; point them to sign in.
+    if db.query_one("SELECT ACCOUNT_ID FROM AK_USER_ACCOUNT WHERE USERNAME = %s", (email,)):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists. Please sign in instead.",
+        )
+
+    by_email = db.query_one("SELECT PASSENGER_ID FROM AK_PASSENGER WHERE EMAIL = %s", (email,))
+    by_phone = db.query_one("SELECT PASSENGER_ID FROM AK_PASSENGER WHERE PHONE = %s", (body.phone,))
+
+    # Phone is a unique business key. If it belongs to someone other than the email match
+    # (or the email is new), we can't tell whose number it is, so refuse rather than guess
+    # or trip the UNIQUE constraint mid-insert.
+    if by_phone and (not by_email or by_phone["PASSENGER_ID"] != by_email["PASSENGER_ID"]):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="That phone number is already registered to another guest.",
+        )
+
+    linked = by_email is not None
+    try:
+        with db.transaction() as cur:
+            if linked:
+                passenger_id = by_email["PASSENGER_ID"]  # returning guest: keep their master record intact
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO AK_PASSENGER
+                        (FIRST_NAME, LAST_NAME, DATE_OF_BIRTH, GENDER, NATIONALITY, EMAIL, PHONE,
+                         STREET_ADDRESS, CITY, STATE, COUNTRY, POSTAL_CODE)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (body.first_name, body.last_name, body.date_of_birth, body.gender.value,
+                     body.nationality, email, body.phone, body.street_address, body.city,
+                     body.state, body.country, body.postal_code),
+                )
+                passenger_id = cur.lastrowid
+
+            # AK_USER_ACCOUNT has an AFTER INSERT audit trigger (D-044) that reads the actor from
+            # session vars. A self sign-up's actor is the guest, whose account id isn't known until
+            # the insert returns, so name them by email now; CREATED_BY stays NULL (no admin creator).
+            audit.set_actor(actor_name=email, cur=cur)
+            cur.execute(
+                """
+                INSERT INTO AK_USER_ACCOUNT
+                    (USERNAME, PASSWORD_HASH, IS_ACTIVE, MUST_CHANGE_PASSWORD, CREATED_DATE, CREATED_BY, ACCOUNT_TYPE)
+                VALUES (%s, %s, 'T', 'F', NOW(), NULL, 'PASSENGER')
+                """,
+                (email, security.hash_password(body.password)),
+            )
+            account_id = cur.lastrowid
+            cur.execute(
+                "INSERT INTO AK_PASSENGER_ACCOUNT (ACCOUNT_ID, PASSENGER_ID) VALUES (%s, %s)",
+                (account_id, passenger_id),
+            )
+            audit.record(
+                "PASSENGER_SELF_REGISTER", actor_id=account_id, actor_name=email,
+                target_type="ACCOUNT", target_id=account_id,
+                details="linked a login to an existing guest" if linked else "new self sign-up",
+                cur=cur,
+            )
+    except pymysql.err.IntegrityError as e:
+        # A concurrent sign-up could still collide on the unique email/phone between our
+        # pre-check and the insert; map it to the same clean 409.
+        if e.args and e.args[0] == 1062:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                detail="An account with this email or phone already exists. Please sign in.",
+            )
+        raise
+
+    display_name, passenger_id_out = _identity(account_id, "PASSENGER")
+    token = security.create_token(
+        {"sub": account_id, "username": email, "account_type": "PASSENGER", "permission_level": None}
+    )
+    return {
+        "success": True,
+        "access_token": token,
+        "token_type": "bearer",
+        "account_id": account_id,
+        "account_type": "PASSENGER",
+        "permission_level": None,
+        "must_change_password": False,
+        "display_name": display_name,
+        "passenger_id": passenger_id_out,
     }
 
 

@@ -16,9 +16,11 @@ from services import (
     admin_service,
     auth_service,
     booking_service,
+    catalog_service,
     health_service,
     insights_service,
     portal_service,
+    self_booking_service,
     ship_service,
     snapshot_service,
     trip_service,
@@ -38,11 +40,13 @@ app.add_middleware(
 # Mount services (one router per domain).
 app.include_router(health_service.router)
 app.include_router(auth_service.router)
+app.include_router(catalog_service.router)
 app.include_router(admin_service.router)
 app.include_router(ship_service.router)
 app.include_router(trip_service.router)
 app.include_router(booking_service.router)
 app.include_router(portal_service.router)
+app.include_router(self_booking_service.router)
 app.include_router(snapshot_service.router)
 app.include_router(wallet_service.router)
 app.include_router(insights_service.router)
