@@ -128,11 +128,24 @@ def delete_ship(ship_id: int, _: CurrentUser = Depends(require_admin)):
     return {"success": True}
 
 
+class DefaultLayoutIn(BaseModel):
+    # Which existing ship's layout to copy. Restricted to a locked ship (one that
+    # has a trip) with a layout — a configuration proven on real voyages. Omitted
+    # (legacy clients) falls back to the largest ship.
+    source_ship_id: int | None = None
+
+
 @router.post("/ships/{ship_id}/default-layout", status_code=201)
-def seed_default_layout(ship_id: int, _: CurrentUser = Depends(require_admin)):
-    """Build a new ship from the standard CARE layout (§5.2): clone the cabins,
-    entertainment units and restaurants of an existing sister ship in one
-    transaction. Refuses if the ship already has any structure or a trip.
+def seed_default_layout(
+    ship_id: int,
+    body: DefaultLayoutIn | None = None,
+    _: CurrentUser = Depends(require_admin),
+):
+    """Build a new ship by copying the layout (cabins, entertainment units and
+    restaurants) of an existing ship in one transaction. The caller picks the
+    source: any locked ship whose layout has been proven on real trips. Refuses
+    if the target already has structure or a trip. With no source given, falls
+    back to the largest existing ship (legacy behaviour).
     """
     _assert_ship_unlocked(ship_id)
     if db.query_one("SELECT 1 AS x FROM AK_STATEROOM WHERE SHIP_ID = %s LIMIT 1", (ship_id,)):
@@ -140,22 +153,43 @@ def seed_default_layout(ship_id: int, _: CurrentUser = Depends(require_admin)):
             status.HTTP_409_CONFLICT,
             detail="Ship already has cabins; the default layout only applies to an empty ship",
         )
-    template = db.query_one(
-        """
-        SELECT s.SHIP_ID
-        FROM AK_SHIP s
-        WHERE s.SHIP_ID <> %s AND EXISTS (SELECT 1 FROM AK_STATEROOM r WHERE r.SHIP_ID = s.SHIP_ID)
-        ORDER BY (SELECT COUNT(*) FROM AK_STATEROOM r WHERE r.SHIP_ID = s.SHIP_ID) DESC, s.SHIP_ID
-        LIMIT 1
-        """,
-        (ship_id,),
-    )
-    if not template:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            detail="No existing ship to copy a layout from; add cabins, units and restaurants manually",
+    source_id = body.source_ship_id if body else None
+    if source_id is not None:
+        if source_id == ship_id:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="A ship cannot copy its own layout")
+        chosen = db.query_one(
+            """
+            SELECT s.SHIP_ID
+            FROM AK_SHIP s
+            WHERE s.SHIP_ID = %s
+              AND EXISTS (SELECT 1 FROM AK_TRIP t WHERE t.SHIP_ID = s.SHIP_ID)
+              AND EXISTS (SELECT 1 FROM AK_STATEROOM r WHERE r.SHIP_ID = s.SHIP_ID)
+            """,
+            (source_id,),
         )
-    src = template["SHIP_ID"]
+        if not chosen:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="Choose a locked ship (one that has a trip) to copy a layout from",
+            )
+        src = chosen["SHIP_ID"]
+    else:
+        template = db.query_one(
+            """
+            SELECT s.SHIP_ID
+            FROM AK_SHIP s
+            WHERE s.SHIP_ID <> %s AND EXISTS (SELECT 1 FROM AK_STATEROOM r WHERE r.SHIP_ID = s.SHIP_ID)
+            ORDER BY (SELECT COUNT(*) FROM AK_STATEROOM r WHERE r.SHIP_ID = s.SHIP_ID) DESC, s.SHIP_ID
+            LIMIT 1
+            """,
+            (ship_id,),
+        )
+        if not template:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="No existing ship to copy a layout from; add cabins, units and restaurants manually",
+            )
+        src = template["SHIP_ID"]
     with db.transaction() as cur:
         cur.execute(
             "INSERT INTO AK_STATEROOM (SHIP_ID, STATEROOM_TYPE_ID, LOCATION, DECK_NUMBER, CABIN_NUMBER) "
