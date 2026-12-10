@@ -10,7 +10,7 @@ import pymysql
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
-from utilities import db, security
+from utilities import audit, db, security
 from utilities.rbac import CurrentUser, require_permission
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -300,6 +300,7 @@ def create_staff(body: StaffCreateIn, admin: CurrentUser = Depends(require_admin
 
     password_hash = security.hash_password(body.password)
     with db.transaction() as cur:
+        audit.set_actor(admin, cur)  # the admin creating this account (AK_USER_ACCOUNT audit trigger)
         cur.execute(
             """
             INSERT INTO AK_USER_ACCOUNT
@@ -336,6 +337,7 @@ def update_staff(account_id: int, body: StaffUpdateIn, admin: CurrentUser = Depe
         raise HTTPException(status.HTTP_409_CONFLICT, detail="Username already exists")
 
     with db.transaction() as cur:
+        audit.set_actor(admin, cur)  # the admin editing this account (AK_USER_ACCOUNT audit trigger)
         if body.first_name is not None or body.last_name is not None or body.permission_level is not None:
             sets, vals = [], []
             if body.first_name is not None:
@@ -377,6 +379,7 @@ def reset_staff_password(account_id: int, admin: CurrentUser = Depends(require_a
             detail="Change your own password from the account menu instead",
         )
     temp = _temp_password()
+    audit.set_actor(admin)  # the admin resetting this account's password (audit trigger)
     db.execute(
         "UPDATE AK_USER_ACCOUNT SET PASSWORD_HASH = %s, MUST_CHANGE_PASSWORD = 'T' WHERE ACCOUNT_ID = %s",
         (security.hash_password(temp), account_id),
@@ -414,6 +417,7 @@ def create_passenger_login(body: PassengerLoginCreateIn, admin: CurrentUser = De
 
     initial_password = passenger["DATE_OF_BIRTH"].strftime("%d%m%Y")
     with db.transaction() as cur:
+        audit.set_actor(admin, cur)  # the admin creating this login (AK_USER_ACCOUNT audit trigger)
         cur.execute(
             """
             INSERT INTO AK_USER_ACCOUNT
@@ -443,9 +447,10 @@ def _passenger_account_or_404(account_id: int) -> dict:
 
 
 @router.post("/passenger-logins/{account_id}/reset")
-def reset_passenger_login(account_id: int, _: CurrentUser = Depends(require_admin)):
+def reset_passenger_login(account_id: int, admin: CurrentUser = Depends(require_admin)):
     """Reset a passenger's portal password back to their date of birth (DDMMYYYY)."""
     row = _passenger_account_or_404(account_id)
+    audit.set_actor(admin)  # the admin resetting this login (audit trigger)
     db.execute(
         "UPDATE AK_USER_ACCOUNT SET PASSWORD_HASH = %s, MUST_CHANGE_PASSWORD = 'T' WHERE ACCOUNT_ID = %s",
         (security.hash_password(row["DATE_OF_BIRTH"].strftime("%d%m%Y")), account_id),
@@ -454,11 +459,92 @@ def reset_passenger_login(account_id: int, _: CurrentUser = Depends(require_admi
 
 
 @router.put("/passenger-logins/{account_id}")
-def update_passenger_login(account_id: int, body: PassengerLoginUpdateIn, _: CurrentUser = Depends(require_admin)):
+def update_passenger_login(account_id: int, body: PassengerLoginUpdateIn, admin: CurrentUser = Depends(require_admin)):
     """Turn a passenger's portal login on or off."""
     _passenger_account_or_404(account_id)
+    audit.set_actor(admin)  # the admin toggling this login (audit trigger)
     db.execute(
         "UPDATE AK_USER_ACCOUNT SET IS_ACTIVE = %s WHERE ACCOUNT_ID = %s",
         ("T" if body.is_active else "F", account_id),
     )
     return {"success": True}
+
+
+# =========================================================================== #
+# Audit log (security hardening, bonus tier — D-044)
+# Read surface for AK_AUDIT_LOG, the APP + TRIGGER append-only trail. Admin-only,
+# so it sits beside the other admin consoles under Analytics in the SPA.
+# =========================================================================== #
+_AUDIT_COLS = (
+    "AUDIT_ID, OCCURRED_AT, SOURCE, ACTION, ACTOR_ACCOUNT_ID, ACTOR_USERNAME, "
+    "TARGET_TYPE, TARGET_ID, DETAILS"
+)
+
+
+@router.get("/audit")
+def list_audit(
+    _: CurrentUser = Depends(require_admin),
+    source: str | None = None,
+    action: str | None = None,
+    actor: str | None = None,
+    target_type: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+):
+    """Filterable, paged view of the audit trail. actor matches an account id (exact) or a
+    username (contains); date_from/date_to are inclusive YYYY-MM-DD days."""
+    where: list[str] = []
+    params: list = []
+    if source in ("APP", "TRIGGER"):
+        where.append("SOURCE = %s"); params.append(source)
+    if action:
+        where.append("ACTION = %s"); params.append(action)
+    if target_type:
+        where.append("TARGET_TYPE = %s"); params.append(target_type)
+    if actor:
+        if actor.isdigit():
+            where.append("ACTOR_ACCOUNT_ID = %s"); params.append(int(actor))
+        else:
+            where.append("ACTOR_USERNAME LIKE %s"); params.append(f"%{actor}%")
+    if date_from:
+        where.append("OCCURRED_AT >= %s"); params.append(date_from)
+    if date_to:
+        where.append("OCCURRED_AT < DATE_ADD(%s, INTERVAL 1 DAY)"); params.append(date_to)
+
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+
+    total = db.query_one(f"SELECT COUNT(*) AS c FROM AK_AUDIT_LOG{clause}", tuple(params))["c"]
+    rows = db.query(
+        f"SELECT {_AUDIT_COLS} FROM AK_AUDIT_LOG{clause} ORDER BY AUDIT_ID DESC LIMIT %s OFFSET %s",
+        tuple(params) + (limit, offset),
+    )
+    # Small, bounded facet lists for the filter dropdowns (the table is append-only and
+    # indexed on ACTION; these DISTINCTs are cheap).
+    actions = [r["ACTION"] for r in db.query("SELECT DISTINCT ACTION FROM AK_AUDIT_LOG ORDER BY ACTION")]
+    targets = [r["TARGET_TYPE"] for r in db.query(
+        "SELECT DISTINCT TARGET_TYPE FROM AK_AUDIT_LOG WHERE TARGET_TYPE IS NOT NULL ORDER BY TARGET_TYPE")]
+    return {
+        "success": True,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "facets": {"sources": ["APP", "TRIGGER"], "actions": actions, "target_types": targets},
+        "data": [
+            {
+                "audit_id": r["AUDIT_ID"],
+                "occurred_at": r["OCCURRED_AT"],
+                "source": r["SOURCE"],
+                "action": r["ACTION"],
+                "actor_account_id": r["ACTOR_ACCOUNT_ID"],
+                "actor_username": r["ACTOR_USERNAME"],
+                "target_type": r["TARGET_TYPE"],
+                "target_id": r["TARGET_ID"],
+                "details": r["DETAILS"],
+            }
+            for r in rows
+        ],
+    }

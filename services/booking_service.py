@@ -89,7 +89,7 @@ import pymysql
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from utilities import db, security
+from utilities import audit, db, security
 from utilities.db_errors import is_deadlock, signal_http
 from utilities.rbac import CurrentUser, require_permission
 
@@ -1250,8 +1250,9 @@ def list_payments(group_id: int, _: CurrentUser = Depends(require_booking)):
 
 
 @router.post("/groups/{group_id}/payments", status_code=201)
-def record_payment(group_id: int, body: PaymentIn, _: CurrentUser = Depends(require_booking)):
+def record_payment(group_id: int, body: PaymentIn, staff: CurrentUser = Depends(require_booking)):
     _get_group_or_404(group_id)
+    audit.set_actor(staff)  # the staff member recording this payment (AK_PAYMENT audit trigger)
     payment_id = db.insert(
         """
         INSERT INTO AK_PAYMENT (GROUP_ID, PAYMENT_DATE, AMOUNT_USD, PAYMENT_METHOD, PAYMENT_TYPE)
@@ -1264,12 +1265,13 @@ def record_payment(group_id: int, body: PaymentIn, _: CurrentUser = Depends(requ
 
 @router.delete("/payments/{payment_id}")
 @db.retry_on_deadlock()
-def void_payment(payment_id: int, _: CurrentUser = Depends(require_booking)):
+def void_payment(payment_id: int, staff: CurrentUser = Depends(require_booking)):
     # A wallet payment moved real money in the passenger's wallet, so voiding it must
     # reverse that first (D-032) — otherwise the group's balance goes back up while the
     # wallet money stays gone. Everything happens in one transaction; the FKs to
     # AK_PAYMENT are ON DELETE SET NULL so the ledger survives the delete.
     with db.transaction() as cur:
+        audit.set_actor(staff, cur)  # the staff member voiding this payment (AK_PAYMENT delete trigger)
         cur.execute(
             "SELECT PAYMENT_ID, PAYMENT_METHOD, AMOUNT_USD FROM AK_PAYMENT WHERE PAYMENT_ID = %s FOR UPDATE",
             (payment_id,),

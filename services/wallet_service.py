@@ -26,7 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from services.booking_service import _get_group_or_404, _money
-from utilities import db
+from utilities import audit, db
 from utilities.rbac import CurrentUser, require_passenger, require_permission
 
 router = APIRouter(tags=["wallet"])
@@ -178,6 +178,8 @@ def staff_topup(passenger_id: int, body: TopUpIn, staff: CurrentUser = Depends(r
         )
         _notify(cur, _account_for_passenger(passenger_id), "WALLET_TOPUP",
                 "Wallet topped up", f"${_money(amount):.2f} was added to your CARE Wallet.")
+        audit.record("WALLET_TOPUP", actor=staff, target_type="WALLET", target_id=passenger_id,
+                     details=f"${_money(amount):.2f} added at the desk", cur=cur)
     return {"success": True, "balance_usd": _money(new_balance)}
 
 
@@ -201,6 +203,8 @@ def create_wallet_charge(group_id: int, body: WalletChargeIn, staff: CurrentUser
                 "Approve a wallet payment",
                 f"CARE is requesting ${_money(amount):.2f} from your wallet. Open it to approve or decline.",
                 request_id)
+        audit.record("WALLET_CHARGE", actor=staff, target_type="GROUP", target_id=group_id,
+                     details=f"requested ${_money(amount):.2f} from passenger {body.passenger_id}", cur=cur)
     return {"success": True, "request_id": request_id, "status": "PENDING"}
 
 
@@ -214,6 +218,7 @@ def wallet_refund(group_id: int, body: WalletChargeIn, staff: CurrentUser = Depe
     with db.transaction() as cur:
         w = _wallet_for_update(cur, body.passenger_id)
         new_balance = Decimal(w["BALANCE_USD"]) + amount
+        audit.set_actor(staff, cur)  # staff issuing the refund (AK_PAYMENT audit trigger)
         cur.execute(
             "INSERT INTO AK_PAYMENT (GROUP_ID, PAYMENT_DATE, AMOUNT_USD, PAYMENT_METHOD, PAYMENT_TYPE) VALUES (%s, CURDATE(), %s, 'WALLET', 'REFUND')",
             (group_id, amount),
@@ -229,6 +234,8 @@ def wallet_refund(group_id: int, body: WalletChargeIn, staff: CurrentUser = Depe
         )
         _notify(cur, _account_for_passenger(body.passenger_id), "WALLET_TOPUP",
                 "Refund to your wallet", f"${_money(amount):.2f} was refunded to your CARE Wallet.")
+        audit.record("WALLET_REFUND", actor=staff, target_type="GROUP", target_id=group_id,
+                     details=f"${_money(amount):.2f} refunded to passenger {body.passenger_id}", cur=cur)
     return {"success": True, "payment_id": payment_id, "balance_usd": _money(new_balance)}
 
 
@@ -258,7 +265,7 @@ def get_payment_request(request_id: int, _: CurrentUser = Depends(require_bookin
 
 @router.post("/payment-requests/{request_id}/cancel")
 @db.retry_on_deadlock()
-def cancel_payment_request(request_id: int, _: CurrentUser = Depends(require_booking)):
+def cancel_payment_request(request_id: int, staff: CurrentUser = Depends(require_booking)):
     """Staff withdraw a still-pending request."""
     with db.transaction() as cur:
         cur.execute("SELECT PASSENGER_ID, STATUS FROM AK_PAYMENT_REQUEST WHERE REQUEST_ID = %s FOR UPDATE", (request_id,))
@@ -270,6 +277,8 @@ def cancel_payment_request(request_id: int, _: CurrentUser = Depends(require_boo
         cur.execute("UPDATE AK_PAYMENT_REQUEST SET STATUS = 'CANCELLED', RESOLVED_AT = NOW() WHERE REQUEST_ID = %s", (request_id,))
         _notify(cur, _account_for_passenger(req["PASSENGER_ID"]), "PAYMENT_DECLINED",
                 "Wallet request withdrawn", "A pending wallet payment request was withdrawn by CARE.", request_id)
+        audit.record("WALLET_REQUEST_CANCEL", actor=staff, target_type="REQUEST", target_id=request_id,
+                     details=f"cancelled pending request for passenger {req['PASSENGER_ID']}", cur=cur)
     return {"success": True, "status": "CANCELLED"}
 
 
@@ -298,6 +307,8 @@ def my_topup(body: TopUpIn, user: CurrentUser = Depends(require_passenger)):
             """,
             (w["WALLET_ID"], amount, new_balance, body.note or "Added from card"),
         )
+        audit.record("WALLET_TOPUP", actor=user, target_type="WALLET", target_id=passenger_id,
+                     details=f"${_money(amount):.2f} self top-up", cur=cur)
     return {"success": True, "balance_usd": _money(new_balance)}
 
 
@@ -349,6 +360,7 @@ def approve_payment_request(request_id: int, user: CurrentUser = Depends(require
             raise HTTPException(status.HTTP_400_BAD_REQUEST,
                                 detail=f"Wallet balance ${_money(balance):.2f} is short of ${_money(amount):.2f}. Top up first.")
         new_balance = balance - amount
+        audit.set_actor(user, cur)  # the passenger approving (AK_PAYMENT audit trigger)
         cur.execute(
             "INSERT INTO AK_PAYMENT (GROUP_ID, PAYMENT_DATE, AMOUNT_USD, PAYMENT_METHOD, PAYMENT_TYPE) VALUES (%s, CURDATE(), %s, 'WALLET', 'PAYMENT')",
             (req["GROUP_ID"], amount),
@@ -368,6 +380,8 @@ def approve_payment_request(request_id: int, user: CurrentUser = Depends(require
         )
         _notify(cur, req["CREATED_BY"], "PAYMENT_APPROVED",
                 "Wallet payment approved", f"A ${_money(amount):.2f} wallet payment was approved by the guest.", request_id)
+        audit.record("WALLET_APPROVE", actor=user, target_type="GROUP", target_id=req["GROUP_ID"],
+                     details=f"approved request {request_id}, ${_money(amount):.2f}", cur=cur)
     return {"success": True, "status": "APPROVED", "payment_id": payment_id, "balance_usd": _money(new_balance)}
 
 
@@ -380,6 +394,8 @@ def decline_payment_request(request_id: int, user: CurrentUser = Depends(require
         cur.execute("UPDATE AK_PAYMENT_REQUEST SET STATUS = 'DECLINED', RESOLVED_AT = NOW() WHERE REQUEST_ID = %s", (request_id,))
         _notify(cur, req["CREATED_BY"], "PAYMENT_DECLINED",
                 "Wallet payment declined", f"A ${_money(Decimal(req['AMOUNT_USD'])):.2f} wallet payment was declined by the guest.", request_id)
+        audit.record("WALLET_DECLINE", actor=user, target_type="GROUP", target_id=req["GROUP_ID"],
+                     details=f"declined request {request_id}", cur=cur)
     return {"success": True, "status": "DECLINED"}
 
 

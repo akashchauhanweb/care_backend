@@ -10,7 +10,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
-from utilities import db, security
+from utilities import audit, db, security
 from utilities.rbac import CurrentUser, get_current_user
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -73,6 +73,13 @@ def login(body: LoginIn):
         or row["IS_ACTIVE"] != "T"
         or not security.verify_password(body.password, row["PASSWORD_HASH"])
     ):
+        audit.record(
+            "LOGIN_FAIL",
+            actor_id=row["ACCOUNT_ID"] if row else None,
+            actor_name=body.username,
+            target_type="SESSION",
+            details="invalid credentials",
+        )
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     permission_level = None
@@ -92,6 +99,13 @@ def login(body: LoginIn):
             "account_type": row["ACCOUNT_TYPE"],
             "permission_level": permission_level,
         }
+    )
+    audit.record(
+        "LOGIN_OK",
+        actor_id=row["ACCOUNT_ID"],
+        actor_name=body.username,
+        target_type="SESSION",
+        details=f"{row['ACCOUNT_TYPE'].lower()} sign-in",
     )
     return {
         "success": True,
@@ -141,6 +155,9 @@ def change_password(body: ChangePasswordIn, user: CurrentUser = Depends(get_curr
             detail="A security question needs both the question and an answer",
         )
 
+    # Name the actor on this connection so the AK_USER_ACCOUNT audit trigger records
+    # that this account changed its own password (actor == target == self-service).
+    audit.set_actor(user)
     if set_question:
         db.execute(
             """
@@ -207,6 +224,9 @@ def recovery_reset(body: RecoveryResetIn):
         # Uniform message; don't say whether the username or the answer was wrong.
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="That answer is not correct")
 
+    # Self-service recovery: the actor is the account itself (no admin, no JWT), so the
+    # audit trigger records this account resetting its own password.
+    audit.set_actor(actor_id=row["ACCOUNT_ID"], actor_name=body.username)
     db.execute(
         """
         UPDATE AK_USER_ACCOUNT
