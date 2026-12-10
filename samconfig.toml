@@ -5,13 +5,13 @@ version = 0.1
 
 [default.global.parameters]
 stack_name = "care-cruise-api"
+region = "us-east-2"
 
 [default.build.parameters]
 # Build the Lambda container image via the Dockerfile.
 use_container = false
 
 [default.deploy.parameters]
-stack_name = "care-cruise-api"
 region = "us-east-2"
 # Use SAM's managed S3 bucket (for the packaged template) and managed ECR repo
 # (for the image) - no account id or bucket name needs to live in this file.
@@ -20,3 +20,6 @@ resolve_image_repos = true
 capabilities = "CAPABILITY_IAM"
 parameter_overrides = "SsmPrefix=\"/care/prod\""
 # CI passes --no-confirm-changeset; locally omit it to review the changeset first.
+s3_prefix = "care-cruise-api"
+confirm_changeset = true
+disable_rollback = true

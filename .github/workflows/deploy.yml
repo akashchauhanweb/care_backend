@@ -1,0 +1,45 @@
+name: Deploy backend
+
+# Every push to main rebuilds the Lambda container image and deploys the SAM
+# stack. Auth is via GitHub OIDC - no AWS keys are stored in the repo.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # required to request the OIDC token
+  contents: read
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-2
+
+      - name: Set up SAM CLI
+        uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Build image
+        run: sam build
+
+      - name: Deploy stack
+        # Override samconfig's interactive/first-deploy choices for CI:
+        # no changeset prompt, roll back on failure, don't fail when nothing changed.
+        run: >
+          sam deploy
+          --no-confirm-changeset
+          --no-disable-rollback
+          --no-fail-on-empty-changeset
