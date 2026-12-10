@@ -92,6 +92,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from utilities import audit, db, security
 from utilities.db_errors import is_deadlock, signal_http
 from utilities.rbac import CurrentUser, require_permission
+from utilities.slug import group_base_slug, unique_slug
 
 router = APIRouter(tags=["booking"])
 
@@ -432,7 +433,9 @@ class GroupMemberIn(BaseModel):
 
 
 class GroupIn(BaseModel):
-    group_name: str = Field(min_length=1, max_length=100)
+    # group_name is system-assigned (B4): the server generates a globally-unique slug from the lead's
+    # last name and the voyage. Any value sent here is ignored; the field stays optional for old clients.
+    group_name: str | None = Field(default=None, max_length=100)
     group_type: str | None = Field(default=None, max_length=30)
     members: list[GroupMemberIn] = Field(min_length=1)
 
@@ -474,6 +477,27 @@ def list_groups(trip_id: int, _: CurrentUser = Depends(require_booking)):
     return {"success": True, "data": rows}
 
 
+def _generate_group_name(trip_id: int, members: list[GroupMemberIn]) -> str:
+    """Globally-unique slug `{leadLastName}-party-{voyage}` with a `-N` counter on collision (B4).
+    Lead is the member flagged IS_LEAD, else the first member. The UNIQUE(GROUP_NAME) constraint is
+    the final backstop; this picks a name that already clears it at generation time."""
+    lead = next((m for m in members if m.is_lead), members[0] if members else None)
+    last_name = ""
+    if lead is not None:
+        row = db.query_one("SELECT LAST_NAME FROM AK_PASSENGER WHERE PASSENGER_ID = %s", (lead.passenger_id,))
+        last_name = row["LAST_NAME"] if row else ""
+    trip = db.query_one("SELECT TRIP_NAME FROM AK_TRIP WHERE TRIP_ID = %s", (trip_id,))
+    base = group_base_slug(last_name, trip["TRIP_NAME"] if trip else "")
+    taken = {
+        r["GROUP_NAME"]
+        for r in db.query(
+            "SELECT GROUP_NAME FROM AK_GUEST_GROUP WHERE GROUP_NAME = %s OR GROUP_NAME LIKE %s",
+            (base, base + "-%"),
+        )
+    }
+    return unique_slug(base, taken)
+
+
 @router.post("/trips/{trip_id}/groups", status_code=201)
 def create_group(trip_id: int, body: GroupIn, _: CurrentUser = Depends(require_booking)):
     _get_or_404("SELECT TRIP_ID FROM AK_TRIP WHERE TRIP_ID = %s", (trip_id,), "Trip")
@@ -482,21 +506,34 @@ def create_group(trip_id: int, body: GroupIn, _: CurrentUser = Depends(require_b
         _assert_passenger_exists(m.passenger_id)
         _assert_one_group_per_trip(trip_id, m.passenger_id)
 
-    try:
-        with db.transaction() as cur:
-            cur.execute(
-                "INSERT INTO AK_GUEST_GROUP (TRIP_ID, GROUP_NAME, GROUP_TYPE) VALUES (%s, %s, %s)",
-                (trip_id, body.group_name, body.group_type),
-            )
-            group_id = cur.lastrowid
-            for m in body.members:
+    # Retry on the rare race where two concurrent creates pick the same slug: the UNIQUE constraint
+    # rejects the loser, we recompute (the winner's name is now in `taken`) and try again.
+    last_err: Exception | None = None
+    for _attempt in range(5):
+        group_name = _generate_group_name(trip_id, body.members)
+        try:
+            with db.transaction() as cur:
                 cur.execute(
-                    "INSERT INTO AK_GROUP_MEMBER (GROUP_ID, PASSENGER_ID, IS_LEAD) VALUES (%s, %s, %s)",
-                    (group_id, m.passenger_id, "T" if m.is_lead else "F"),
+                    "INSERT INTO AK_GUEST_GROUP (TRIP_ID, GROUP_NAME, GROUP_TYPE) VALUES (%s, %s, %s)",
+                    (trip_id, group_name, body.group_type),
                 )
-    except (pymysql.err.IntegrityError, pymysql.err.OperationalError) as e:
-        raise _db_error_http(e)
-    return {"success": True, "group_id": group_id}
+                group_id = cur.lastrowid
+                for m in body.members:
+                    cur.execute(
+                        "INSERT INTO AK_GROUP_MEMBER (GROUP_ID, PASSENGER_ID, IS_LEAD) VALUES (%s, %s, %s)",
+                        (group_id, m.passenger_id, "T" if m.is_lead else "F"),
+                    )
+            return {"success": True, "group_id": group_id, "group_name": group_name}
+        except pymysql.err.IntegrityError as e:
+            if e.args and e.args[0] == 1062:  # duplicate GROUP_NAME lost the race — regenerate and retry
+                last_err = e
+                continue
+            raise _db_error_http(e)
+        except pymysql.err.OperationalError as e:
+            raise _db_error_http(e)
+    raise _db_error_http(last_err) if last_err else HTTPException(
+        status.HTTP_409_CONFLICT, detail="Could not assign a unique group name; please try again."
+    )
 
 
 @router.get("/groups/{group_id}")

@@ -81,7 +81,14 @@ def list_trips(_: CurrentUser = Depends(require_staff)):
 
 @router.post("", status_code=201)
 def create_trip(body: TripIn, _: CurrentUser = Depends(require_trips)):
-    _get_or_404("SELECT SHIP_ID FROM AK_SHIP WHERE SHIP_ID = %s", (body.ship_id,), "Ship")
+    ship = _get_or_404("SELECT SHIP_ID, IS_LOCKED FROM AK_SHIP WHERE SHIP_ID = %s", (body.ship_id,), "Ship")
+    # A trip can only be scheduled on a ship whose layout is locked (U8): the operator commits the
+    # structure first, then plans sailings on it.
+    if ship["IS_LOCKED"] != "T":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="This ship's layout is not locked yet. Lock the ship before scheduling a trip on it.",
+        )
     new_id = db.insert(
         "INSERT INTO AK_TRIP (SHIP_ID, TRIP_NAME) VALUES (%s, %s)", (body.ship_id, body.trip_name)
     )

@@ -378,8 +378,10 @@ def seed() -> None:
 
                 adults = [m for m in five_plus if age_on(m["dob"], ref) >= 18]
                 lead = adults[0] if adults else (five_plus[0] if five_plus else members[0])
+                # Intermediate name, unique per (lead, trip) so a reseed never trips UNIQUE(GROUP_NAME);
+                # the migrate_group_name_unique finalize pass rewrites every group to its final slug.
                 cur.execute("INSERT INTO AK_GUEST_GROUP (TRIP_ID, GROUP_NAME, GROUP_TYPE) VALUES (%s,%s,%s)",
-                            (trip["id"], f"{lead['id']}-party", random.choice(["FAMILY", "FRIENDS"])))
+                            (trip["id"], f"{lead['id']}-party-{trip['id']}", random.choice(["FAMILY", "FRIENDS"])))
                 group_id = cur.lastrowid
                 for m in members:
                     cur.execute("INSERT INTO AK_GROUP_MEMBER (GROUP_ID, PASSENGER_ID, IS_LEAD) VALUES (%s,%s,%s)",
@@ -546,10 +548,10 @@ def report() -> None:
         print(f"  {t:<26} {db.query_one(f'SELECT COUNT(*) AS c FROM {t}')['c']}")
     print("\nShips:")
     for r in db.query(
-        "SELECT s.SHIP_ID, s.SHIP_NAME, "
+        "SELECT s.SHIP_ID, s.SHIP_NAME, s.IS_LOCKED, "
         "(SELECT COUNT(*) FROM AK_STATEROOM r WHERE r.SHIP_ID=s.SHIP_ID) cabins, "
         "(SELECT COUNT(*) FROM AK_TRIP t WHERE t.SHIP_ID=s.SHIP_ID) trips FROM AK_SHIP s ORDER BY s.SHIP_ID"):
-        lock = "LOCKED" if r["trips"] else "unlocked"
+        lock = "LOCKED" if r["IS_LOCKED"] == "T" else "unlocked"
         print(f"  {r['SHIP_NAME']:<16} cabins={r['cabins']:<4} trips={r['trips']:<3} {lock}")
     paid = db.query_one(
         "SELECT SUM(CASE WHEN PAYMENT_TYPE='PAYMENT' THEN AMOUNT_USD ELSE 0 END) p, "
@@ -564,5 +566,11 @@ def report() -> None:
 
 if __name__ == "__main__":
     seed()
+    # Keep the demo data in step with the schema migrations: lock every ship that has a trip (U8),
+    # and rename all groups to globally-unique slugs + add UNIQUE(GROUP_NAME) (B4). Both are idempotent.
+    import migrate_ship_lock
+    import migrate_group_name_unique
+    migrate_ship_lock.main()
+    migrate_group_name_unique.main()
     report()
     print("\nSeed complete.")

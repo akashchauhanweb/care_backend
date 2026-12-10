@@ -46,12 +46,14 @@ def _integrity_http(e: pymysql.err.IntegrityError) -> HTTPException:
 
 
 def _assert_ship_unlocked(ship_id: int) -> None:
-    """Ship must exist and have no trip (structure-lock rule §7.5)."""
-    _get_or_404("SELECT SHIP_ID FROM AK_SHIP WHERE SHIP_ID = %s", (ship_id,), "Ship")
-    if db.query_one("SELECT 1 AS x FROM AK_TRIP WHERE SHIP_ID = %s LIMIT 1", (ship_id,)):
+    """Ship must exist and be unlocked. Locking is now explicit (U8): the structure is editable
+    while IS_LOCKED = 'F' and read-only once an admin locks it. A ship with trips is always locked
+    (a trip can only be scheduled on a locked ship, and unlock refuses a ship that has trips)."""
+    ship = _get_or_404("SELECT IS_LOCKED FROM AK_SHIP WHERE SHIP_ID = %s", (ship_id,), "Ship")
+    if ship["IS_LOCKED"] == "T":
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            detail="Ship structure is locked: the ship already has at least one trip",
+            detail="Ship structure is locked. Unlock the ship to change its layout.",
         )
 
 
@@ -83,14 +85,14 @@ class ShipIn(BaseModel):
 def list_ships(_: CurrentUser = Depends(require_admin)):
     rows = db.query(
         """
-        SELECT s.SHIP_ID, s.SHIP_NAME,
+        SELECT s.SHIP_ID, s.SHIP_NAME, s.IS_LOCKED,
                (SELECT COUNT(*) FROM AK_TRIP t WHERE t.SHIP_ID = s.SHIP_ID) AS trip_count,
                (SELECT COUNT(*) FROM AK_STATEROOM r WHERE r.SHIP_ID = s.SHIP_ID) AS cabin_count
         FROM AK_SHIP s ORDER BY s.SHIP_NAME
         """
     )
     for r in rows:
-        r["structure_locked"] = r["trip_count"] > 0
+        r["structure_locked"] = r["IS_LOCKED"] == "T"
     return {"success": True, "data": rows}
 
 
@@ -102,11 +104,37 @@ def create_ship(body: ShipIn, _: CurrentUser = Depends(require_admin)):
 
 @router.get("/ships/{ship_id}")
 def get_ship(ship_id: int, _: CurrentUser = Depends(require_admin)):
-    ship = _get_or_404("SELECT SHIP_ID, SHIP_NAME FROM AK_SHIP WHERE SHIP_ID = %s", (ship_id,), "Ship")
-    ship["structure_locked"] = bool(
-        db.query_one("SELECT 1 AS x FROM AK_TRIP WHERE SHIP_ID = %s LIMIT 1", (ship_id,))
-    )
+    ship = _get_or_404("SELECT SHIP_ID, SHIP_NAME, IS_LOCKED FROM AK_SHIP WHERE SHIP_ID = %s", (ship_id,), "Ship")
+    ship["structure_locked"] = ship["IS_LOCKED"] == "T"
     return {"success": True, "data": ship}
+
+
+@router.post("/ships/{ship_id}/lock")
+def lock_ship(ship_id: int, _: CurrentUser = Depends(require_admin)):
+    """Lock a ship's structure (U8). A locked ship is read-only and is the only kind the trip
+    planner will schedule. Requires at least one cabin — an empty ship can't host a bookable trip."""
+    _get_or_404("SELECT SHIP_ID FROM AK_SHIP WHERE SHIP_ID = %s", (ship_id,), "Ship")
+    if not db.query_one("SELECT 1 AS x FROM AK_STATEROOM WHERE SHIP_ID = %s LIMIT 1", (ship_id,)):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Add at least one cabin before locking the ship.",
+        )
+    db.execute("UPDATE AK_SHIP SET IS_LOCKED = 'T' WHERE SHIP_ID = %s", (ship_id,))
+    return {"success": True}
+
+
+@router.post("/ships/{ship_id}/unlock")
+def unlock_ship(ship_id: int, _: CurrentUser = Depends(require_admin)):
+    """Unlock a ship so its structure can be edited again. Refused once the ship has trips —
+    bookings depend on a fixed layout."""
+    _get_or_404("SELECT SHIP_ID FROM AK_SHIP WHERE SHIP_ID = %s", (ship_id,), "Ship")
+    if db.query_one("SELECT 1 AS x FROM AK_TRIP WHERE SHIP_ID = %s LIMIT 1", (ship_id,)):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="Ship has trips scheduled; it cannot be unlocked.",
+        )
+    db.execute("UPDATE AK_SHIP SET IS_LOCKED = 'F' WHERE SHIP_ID = %s", (ship_id,))
+    return {"success": True}
 
 
 @router.delete("/ships/{ship_id}")
@@ -129,9 +157,9 @@ def delete_ship(ship_id: int, _: CurrentUser = Depends(require_admin)):
 
 
 class DefaultLayoutIn(BaseModel):
-    # Which existing ship's layout to copy. Restricted to a locked ship (one that
-    # has a trip) with a layout — a configuration proven on real voyages. Omitted
-    # (legacy clients) falls back to the largest ship.
+    # Which existing ship's layout to copy. Restricted to a locked ship (IS_LOCKED='T')
+    # with a layout — a configuration the operator has signed off. Omitted (legacy
+    # clients) falls back to the largest ship.
     source_ship_id: int | None = None
 
 
@@ -162,7 +190,7 @@ def seed_default_layout(
             SELECT s.SHIP_ID
             FROM AK_SHIP s
             WHERE s.SHIP_ID = %s
-              AND EXISTS (SELECT 1 FROM AK_TRIP t WHERE t.SHIP_ID = s.SHIP_ID)
+              AND s.IS_LOCKED = 'T'
               AND EXISTS (SELECT 1 FROM AK_STATEROOM r WHERE r.SHIP_ID = s.SHIP_ID)
             """,
             (source_id,),
@@ -170,7 +198,7 @@ def seed_default_layout(
         if not chosen:
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST,
-                detail="Choose a locked ship (one that has a trip) to copy a layout from",
+                detail="Choose a locked ship to copy a layout from",
             )
         src = chosen["SHIP_ID"]
     else:
