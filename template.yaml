@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  CARE Cruise API - a container-image Lambda behind an API Gateway HTTP API.
+  Secrets are read at runtime from SSM Parameter Store (nothing secret lives in
+  this template or the image). Sized to stay within the AWS free tier.
+
+Parameters:
+  SsmPrefix:
+    Type: String
+    Default: /care/prod
+    Description: Parameter Store path prefix holding CARE's config and secrets.
+
+Globals:
+  Function:
+    # API Gateway HTTP API caps integration time at 29s; match it.
+    Timeout: 29
+    MemorySize: 512
+    Architectures:
+      - x86_64
+
+Resources:
+  CareHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      # CORS is handled inside the app (FastAPI CORSMiddleware, origins from SSM),
+      # so it is deliberately NOT configured here - configuring both would send
+      # duplicate Access-Control-* headers.
+      StageName: $default
+
+  CareApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      # The image CMD (main.handler) comes from the Dockerfile.
+      Environment:
+        Variables:
+          APP_ENV: production
+          SSM_PREFIX: !Ref SsmPrefix
+      Policies:
+        - Statement:
+            - Sid: ReadCareParameters
+              Effect: Allow
+              Action:
+                - ssm:GetParametersByPath
+                - ssm:GetParameters
+                - ssm:GetParameter
+              Resource:
+                - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}
+                - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/*
+            - Sid: DecryptCareParameters
+              Effect: Allow
+              Action:
+                - kms:Decrypt
+              Resource: '*'
+              Condition:
+                StringEquals:
+                  kms:ViaService: !Sub ssm.${AWS::Region}.amazonaws.com
+      Events:
+        Root:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CareHttpApi
+            Path: /
+            Method: ANY
+        Proxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref CareHttpApi
+            Path: /{proxy+}
+            Method: ANY
+    Metadata:
+      DockerContext: ./
+      Dockerfile: Dockerfile
+      DockerTag: latest
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL of the CARE API - set this as VITE_API_BASE for the web build.
+    Value: !Sub https://${CareHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  FunctionName:
+    Description: Deployed Lambda function name.
+    Value: !Ref CareApiFunction

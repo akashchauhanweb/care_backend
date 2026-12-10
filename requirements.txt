@@ -1,0 +1,10 @@
+# CARE backend runtime dependencies
+fastapi==0.115.0
+mangum==0.17.0            # ASGI -> AWS Lambda adapter
+pymysql==1.1.1           # MySQL driver (pure Python)
+pydantic-settings==2.5.2 # typed config from env / .env
+bcrypt==4.2.0            # password hashing
+pyjwt==2.9.0             # JWT encode/verify
+
+# Local development only (not needed in the Lambda image):
+uvicorn[standard]==0.30.6

@@ -1,0 +1,23 @@
+# Never bake secrets or local cruft into the Lambda image.
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.git/
+.gitignore
+.dockerignore
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+README.md
+.DS_Store
+
+# Deploy tooling + dev-only scripts: never imported by the app at runtime.
+.aws-sam/
+samconfig.toml
+template.yaml
+.github/
+scripts/
