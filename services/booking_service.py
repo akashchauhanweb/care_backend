@@ -1135,6 +1135,16 @@ def get_reservation(res_id: int, _: CurrentUser = Depends(require_booking)):
 @router.delete("/reservations/{res_id}")
 def delete_reservation(res_id: int, _: CurrentUser = Depends(require_booking)):
     _get_reservation_or_404(res_id)
+    # A checked-in guest carries a FEE_APPLIED_USD that counts on the group statement; deleting
+    # the reservation would drop that charge silently. Make staff undo the check-in first.
+    if db.query_one(
+        "SELECT 1 FROM AK_ENT_RESERVATION_GUEST WHERE RESERVATION_ID = %s AND CHECKED_IN_AT IS NOT NULL",
+        (res_id,),
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="A guest on this reservation is checked in; undo the check-in before deleting it.",
+        )
     with db.transaction() as cur:
         cur.execute("DELETE FROM AK_ENT_RESERVATION_GUEST WHERE RESERVATION_ID = %s", (res_id,))
         cur.execute("DELETE FROM AK_ENT_RESERVATION WHERE RESERVATION_ID = %s", (res_id,))
@@ -1287,16 +1297,59 @@ def list_payments(group_id: int, _: CurrentUser = Depends(require_booking)):
 
 
 @router.post("/groups/{group_id}/payments", status_code=201)
+@db.retry_on_deadlock()
 def record_payment(group_id: int, body: PaymentIn, staff: CurrentUser = Depends(require_booking)):
-    _get_group_or_404(group_id)
-    audit.set_actor(staff)  # the staff member recording this payment (AK_PAYMENT audit trigger)
-    payment_id = db.insert(
-        """
-        INSERT INTO AK_PAYMENT (GROUP_ID, PAYMENT_DATE, AMOUNT_USD, PAYMENT_METHOD, PAYMENT_TYPE)
-        VALUES (%s, COALESCE(%s, CURDATE()), %s, %s, %s)
-        """,
-        (group_id, body.payment_date, body.amount_usd, body.payment_method.value, body.payment_type.value),
-    )
+    # A WALLET payment moves real money in a passenger's wallet, so it is only ever created
+    # by the wallet flow (staff raise a charge -> the guest approves it in their portal, which
+    # debits the wallet and writes the AK_PAYMENT + ledger rows together). Recording one here
+    # would book the payment with no matching wallet movement, so it is refused.
+    if body.payment_method is PaymentMethod.WALLET:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Wallet payments are approved by the guest from their portal; raise a wallet charge instead.",
+        )
+    amount = Decimal(str(body.amount_usd))
+    with db.transaction() as cur:
+        # Lock the group so the balance can't be raced by a concurrent payment/refund: the cap
+        # below reads the §8 balance view and the insert both happen under this one lock.
+        cur.execute("SELECT GROUP_ID FROM AK_GUEST_GROUP WHERE GROUP_ID = %s FOR UPDATE", (group_id,))
+        if cur.fetchone() is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Group not found")
+        cur.execute(
+            "SELECT PAYMENTS_TOTAL, REFUNDS_TOTAL, BALANCE_DUE FROM AK_V_GROUP_BALANCE WHERE GROUP_ID = %s",
+            (group_id,),
+        )
+        bal = cur.fetchone() or {}
+        balance_due = Decimal(bal.get("BALANCE_DUE") or 0)
+        net_collected = Decimal(bal.get("PAYMENTS_TOTAL") or 0) - Decimal(bal.get("REFUNDS_TOTAL") or 0)
+        if body.payment_type is PaymentType.REFUND:
+            # A refund can't hand back more than the group has actually paid in (net of prior refunds).
+            if amount > net_collected:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    detail=f"Refund ${_money(amount):.2f} is more than the ${_money(net_collected):.2f} collected from this group.",
+                )
+        else:
+            # A payment can't exceed what is still owed.
+            if balance_due <= 0:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    detail="This group's balance is already settled; no further payment is due.",
+                )
+            if amount > balance_due:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    detail=f"Payment ${_money(amount):.2f} is more than the ${_money(balance_due):.2f} balance due.",
+                )
+        audit.set_actor(staff, cur)  # the staff member recording this payment (AK_PAYMENT audit trigger)
+        cur.execute(
+            """
+            INSERT INTO AK_PAYMENT (GROUP_ID, PAYMENT_DATE, AMOUNT_USD, PAYMENT_METHOD, PAYMENT_TYPE)
+            VALUES (%s, COALESCE(%s, CURDATE()), %s, %s, %s)
+            """,
+            (group_id, body.payment_date, body.amount_usd, body.payment_method.value, body.payment_type.value),
+        )
+        payment_id = cur.lastrowid
     return {"success": True, "payment_id": payment_id}
 
 

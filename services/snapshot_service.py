@@ -42,10 +42,20 @@ TABLES = {
 
 
 @router.get("/snapshot")
-def snapshot(_: CurrentUser = Depends(require_staff)):
-    data = {key: db.query(f"SELECT * FROM {table}") for key, table in TABLES.items()}
+def snapshot(user: CurrentUser = Depends(require_staff)):
+    # The staff/user account tables back admin-only screens (Staff Accounts, Passenger Logins,
+    # the admin dashboard); a non-admin agent's screens never read them, and otherwise the rows
+    # sit in the browser for any staff level. So they are withheld below ADMIN — returned as
+    # empty arrays (the client maps every key, so the keys must still be present).
+    # passengerAccounts stays for all staff: the booking desk shows whether a guest has a portal
+    # login, and those rows carry only ACCOUNT_ID + PASSENGER_ID (no secrets).
+    is_admin = user.permission_level == "ADMIN"
+    skip = set() if is_admin else {"AK_STAFF_ACCOUNT"}
+    data = {key: db.query(f"SELECT * FROM {table}") for key, table in TABLES.items() if table not in skip}
+    if not is_admin:
+        data["staffAccounts"] = []
     data["userAccounts"] = db.query(
         "SELECT ACCOUNT_ID, USERNAME, IS_ACTIVE, MUST_CHANGE_PASSWORD, CREATED_DATE, CREATED_BY, ACCOUNT_TYPE "
         "FROM AK_USER_ACCOUNT"
-    )
+    ) if is_admin else []
     return {"success": True, "data": data}

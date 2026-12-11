@@ -21,6 +21,8 @@ env/
 .env.*
 !.env.example
 *.pem
+# except the Amazon RDS CA bundle, which must ship in the repo + Lambda image for verified TLS
+!certs/rds-global-bundle.pem
 
 # Serverless / AWS Lambda
 .serverless/

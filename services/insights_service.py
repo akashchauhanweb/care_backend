@@ -308,11 +308,11 @@ ANALYTICS: dict[str, dict] = {
         "technique": "SET operator (UNION)",
         "explanation": "The set of embarkation ports UNION the set of disembarkation ports (derived from the trip-summary view), the port footprint operations must staff and provision.",
         "sql": """
-            SELECT po.PORT_NAME AS Port, 'Embarkation' AS Role
+            SELECT UPPER(po.PORT_NAME) AS Port, 'Embarkation' AS Role
             FROM AK_PORT po
             WHERE po.PORT_ID IN (SELECT START_PORT_ID FROM AK_V_TRIP_SUMMARY WHERE START_PORT_ID IS NOT NULL)
             UNION
-            SELECT po.PORT_NAME AS Port, 'Disembarkation' AS Role
+            SELECT UPPER(po.PORT_NAME) AS Port, 'Disembarkation' AS Role
             FROM AK_PORT po
             WHERE po.PORT_ID IN (SELECT END_PORT_ID FROM AK_V_TRIP_SUMMARY WHERE END_PORT_ID IS NOT NULL)
             ORDER BY Port, Role

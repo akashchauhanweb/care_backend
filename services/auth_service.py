@@ -13,9 +13,35 @@ from pydantic import BaseModel, Field
 
 from services.booking_service import PassengerIn
 from utilities import audit, db, security
+from utilities.security import Password
 from utilities.rbac import CurrentUser, get_current_user
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+# Brute-force throttle: after this many failures for one username inside the window, refuse
+# further attempts (counted from the append-only, indexed AK_AUDIT_LOG). Applies to sign-in
+# (LOGIN_FAIL) and self-service recovery (RECOVERY_FAIL).
+_MAX_FAILS = 8
+_WINDOW_MIN = 15
+
+
+def _rate_limited(username: str, action: str) -> bool:
+    row = db.query_one(
+        """
+        SELECT COUNT(*) AS c FROM AK_AUDIT_LOG
+        WHERE ACTION = %s AND ACTOR_USERNAME = %s
+          AND OCCURRED_AT >= (NOW() - INTERVAL %s MINUTE)
+        """,
+        (action, username, _WINDOW_MIN),
+    )
+    return (row["c"] if row else 0) >= _MAX_FAILS
+
+
+def _too_many() -> HTTPException:
+    return HTTPException(
+        status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="Too many attempts. Please wait a few minutes and try again.",
+    )
 
 
 def _identity(account_id: int, account_type: str) -> tuple[str, int | None]:
@@ -44,7 +70,7 @@ class LoginIn(BaseModel):
 
 class ChangePasswordIn(BaseModel):
     current_password: str
-    new_password: str = Field(min_length=8)
+    new_password: Password
     # Optional; the first-sign-in flow sends both to set the recovery question (D-039).
     security_question: str | None = Field(default=None, max_length=255)
     security_answer: str | None = Field(default=None, min_length=1)
@@ -57,18 +83,20 @@ class RecoveryQuestionIn(BaseModel):
 class RecoveryResetIn(BaseModel):
     username: str
     answer: str = Field(min_length=1)
-    new_password: str = Field(min_length=8)
+    new_password: Password
 
 
 class RegisterIn(PassengerIn):
     """Self sign-up: a guest's full master-record fields (reusing the booking desk's
     PassengerIn validation, so the CHECKs are mirrored to clean 422s) plus the password
     they choose for themselves."""
-    password: str = Field(min_length=8)
+    password: Password
 
 
 @router.post("/login")
 def login(body: LoginIn):
+    if _rate_limited(body.username, "LOGIN_FAIL"):
+        raise _too_many()
     row = db.query_one(
         """
         SELECT ACCOUNT_ID, PASSWORD_HASH, IS_ACTIVE, MUST_CHANGE_PASSWORD, ACCOUNT_TYPE
@@ -317,6 +345,8 @@ def recovery_question(body: RecoveryQuestionIn):
 @router.post("/recovery/reset")
 def recovery_reset(body: RecoveryResetIn):
     """Verify the security answer and set a new password (self-service, D-039)."""
+    if _rate_limited(body.username, "RECOVERY_FAIL"):
+        raise _too_many()
     row = db.query_one(
         """
         SELECT ACCOUNT_ID, SECURITY_ANSWER_HASH, IS_ACTIVE
@@ -330,7 +360,15 @@ def recovery_reset(body: RecoveryResetIn):
         or not row["SECURITY_ANSWER_HASH"]
         or not security.verify_answer(body.answer, row["SECURITY_ANSWER_HASH"])
     ):
-        # Uniform message; don't say whether the username or the answer was wrong.
+        # Record the miss so repeated wrong answers trip the throttle above, then give a
+        # uniform message (don't say whether the username or the answer was wrong).
+        audit.record(
+            "RECOVERY_FAIL",
+            actor_id=row["ACCOUNT_ID"] if row else None,
+            actor_name=body.username,
+            target_type="SESSION",
+            details="incorrect security answer",
+        )
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="That answer is not correct")
 
     # Self-service recovery: the actor is the account itself (no admin, no JWT), so the

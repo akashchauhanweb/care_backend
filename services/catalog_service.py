@@ -120,6 +120,27 @@ def get_voyage(trip_id: int):
         (ship_id, trip_id),
     )
 
+    # Packages are a fleet-wide catalog (any voyage can sell them); entertainment is placed
+    # per ship (AK_ENTERTAINMENT_UNIT), so we show only what is actually aboard this ship.
+    # Both are read-only marketing data — the same kind the landing page already shows — and
+    # feed the self-service checkout's optional extras step.
+    packages = db.query(
+        """
+        SELECT PACKAGE_ID packageId, PACKAGE_NAME packageName, PACKAGE_CATEGORY category,
+               PRICING_UNIT pricingUnit, PRICE_USD priceUsd, MIN_AGE minAge
+        FROM AK_PACKAGE ORDER BY PACKAGE_CATEGORY, PRICE_USD
+        """,
+    )
+    entertainment = db.query(
+        """
+        SELECT DISTINCT e.ENTERTAINMENT_ID entertainmentId, e.ENTERTAINMENT_NAME entertainmentName,
+               e.FEE_USD feeUsd, e.MIN_AGE minAge
+        FROM AK_ENTERTAINMENT_UNIT u JOIN AK_ENTERTAINMENT e ON e.ENTERTAINMENT_ID = u.ENTERTAINMENT_ID
+        WHERE u.SHIP_ID = %s ORDER BY e.ENTERTAINMENT_NAME
+        """,
+        (ship_id,),
+    )
+
     booked = {r["STATEROOM_ID"] for r in db.query(
         "SELECT DISTINCT STATEROOM_ID FROM AK_STATEROOM_BOOKING WHERE TRIP_ID = %s", (trip_id,))}
     cabin_rows = db.query(
@@ -157,4 +178,6 @@ def get_voyage(trip_id: int):
         "route": [{"name": s["city"], "at": s["arrival"] or s["departure"]} for s in segments],
         "roomTypes": room_types,
         "cabins": cabins,
+        "packages": packages,
+        "entertainment": entertainment,
     }}

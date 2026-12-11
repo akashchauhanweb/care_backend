@@ -27,7 +27,16 @@ from services import (
     wallet_service,
 )
 
-app = FastAPI(title="CARE Cruise API", version="0.1.0")
+_is_dev = settings.APP_ENV == "development"
+app = FastAPI(
+    title="CARE Cruise API",
+    version="0.1.0",
+    # Outside development, hide the interactive API explorer and its schema so the full
+    # route list isn't published in production (set APP_ENV=development to re-enable locally).
+    docs_url="/docs" if _is_dev else None,
+    redoc_url="/redoc" if _is_dev else None,
+    openapi_url="/openapi.json" if _is_dev else None,
+)
 
 app.add_middleware(
     CORSMiddleware,

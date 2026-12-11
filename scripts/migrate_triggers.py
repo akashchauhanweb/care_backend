@@ -3,12 +3,17 @@
 Part 1's DDL comments label several §7 rules "trigger-enforced", but Part 2 has
 been enforcing all of them in Python app-logic. This adds the triggers as
 DEFENCE-IN-DEPTH *behind* that app-logic (it does not replace it): each trigger
-mirrors the matching Python rule EXACTLY, so it never rejects an insert the app
-would accept, and fires only when a write bypasses the app (e.g. a raw INSERT, a
-future bug). Each raises SIGNAL SQLSTATE '45000' with a readable MESSAGE_TEXT and
-a MYSQL_ERRNO sentinel that carries the HTTP status the API should return
-(45409 -> 409, 45400 -> 400); utilities/db_errors.signal_http maps it to a clean
-4xx, so the triggers sit on the real write path.
+mirrors the matching Python rule EXACTLY, so it never rejects a write the app
+would accept, and fires only when a write bypasses the app (e.g. a raw INSERT or
+UPDATE, a future bug). Each raises SIGNAL SQLSTATE '45000' with a readable
+MESSAGE_TEXT whose 3-digit prefix carries the HTTP status the API should return
+(409 / 400); utilities/db_errors.signal_http maps it to a clean 4xx.
+
+Each rule is guarded on BOTH inserts AND updates (D-050): the BEFORE INSERT
+trigger keeps its original name (so report/doc references stay valid) and a
+matching BEFORE UPDATE trigger (suffix _UPD) backstops a raw UPDATE that would
+otherwise slip a row into a violating state. The bodies use NEW only, so the
+same body serves both events.
 
 Rules covered (the §7 numbers from the handoff), with the Python rule each mirrors:
   r5  structure lock     AK_STATEROOM / AK_ENTERTAINMENT_UNIT / AK_RESTAURANT
@@ -26,25 +31,30 @@ Rules covered (the §7 numbers from the handoff), with the Python rule each mirr
   r4  cabin on trip ship AK_TRIP_STATEROOM
                          (trip_service.set_pricing ship check)           -> 400
 
+The structure-lock triggers key on AK_SHIP.IS_LOCKED = 'T' (D-050), matching the
+explicit lock the app uses (ship_service._assert_ship_unlocked) — so a locked
+ship WITHOUT trips is now protected at the DB too, not only by the API. (The old
+version keyed on "the ship has a trip", which missed that case.) DELETE is not
+guarded: delete_ship legitimately cascade-deletes a locked-but-tripless ship's
+structure.
+
 Not done as triggers (deliberately): r3 trip-date overlap is a segment-set-level
 check (awkward per-row); r8 location-price ascending is UI guidance only.
 
 The HTTP status is carried as a 3-digit prefix on the MESSAGE_TEXT ("409 ..." /
-"400 ..."); utilities/db_errors.signal_http strips it and uses the rest as the
-detail. (We deliberately do NOT use MYSQL_ERRNO for this: the wire error-code field
-is 16-bit, so a sentinel like 45409 wraps to a negative value and PyMySQL then
-misclassifies the exception. A text prefix is version-proof and self-contained.)
-The errno therefore stays the real SIGNAL code 1644 (ER_SIGNAL_EXCEPTION).
+"400 ..."); signal_http strips it and uses the rest as the detail. (We do NOT use
+MYSQL_ERRNO: the wire error-code field is 16-bit, so a sentinel like 45409 wraps
+to a negative value and PyMySQL misclassifies the exception. A text prefix is
+version-proof.) The errno therefore stays the real SIGNAL code 1644.
 
-Age is always taken at the trip start = COALESCE(MIN(DEPARTURE_DATETIME), NOW()),
-exactly like booking_service._trip_start_date; a guest under 5 at that date is free
-and uncounted, matching the Python bed/package rules. TIMESTAMPDIFF(YEAR, dob, start)
-equals booking_service._age_on(dob, start).
+Age is always taken at the trip start via AK_FN_AGE_AT_TRIP_START (D-038) or an
+inline COALESCE(MIN(DEPARTURE_DATETIME), NOW()) — both equal
+booking_service._age_on(dob, start); a guest under 5 at that date is free and
+uncounted, matching the Python bed/package rules.
 
 Idempotent (DROP TRIGGER IF EXISTS before each CREATE). Sent via PyMySQL, which
-executes one compound CREATE TRIGGER ... BEGIN ... END as a single statement, so no
-DELIMITER is needed here (the mirror in AK_Project_Part1_mysql.sql uses DELIMITER $$
-because that file is loaded by the mysql CLI). Pass --down to drop them all.
+executes one compound CREATE TRIGGER ... BEGIN ... END as a single statement, so
+no DELIMITER is needed here. Pass --down to drop them all.
 
 Run from the care_backend directory so `config` (.env) loads:
     .venv/bin/python scripts/migrate_triggers.py          # create / replace
@@ -60,26 +70,22 @@ P409 = "409 "
 P400 = "400 "
 
 
-def _lock_trigger(name: str, table: str) -> str:
-    """Structure-lock trigger body for one of the three per-ship structure tables."""
-    return f"""
-CREATE TRIGGER {name}
-BEFORE INSERT ON {table}
-FOR EACH ROW
-BEGIN
-    IF EXISTS (SELECT 1 FROM AK_TRIP WHERE SHIP_ID = NEW.SHIP_ID) THEN
+def _trg(name: str, event: str, table: str, body: str) -> str:
+    """One BEFORE <event> trigger wrapping a NEW-only rule body."""
+    return f"CREATE TRIGGER {name}\nBEFORE {event} ON {table}\nFOR EACH ROW\nBEGIN\n{body}\nEND"
+
+
+# --------------------------------------------------------------------------- #
+# Rule bodies (NEW only, so the same body guards INSERT and UPDATE)
+# --------------------------------------------------------------------------- #
+_LOCK_BODY = f"""
+    IF (SELECT IS_LOCKED FROM AK_SHIP WHERE SHIP_ID = NEW.SHIP_ID) = 'T' THEN
         SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = '{P409}Ship structure is locked: the ship already has at least one trip';
+            SET MESSAGE_TEXT = '{P409}Ship structure is locked: unlock the ship to change its layout';
     END IF;
-END
 """
 
-
-ONE_GROUP_PER_TRIP = f"""
-CREATE TRIGGER AK_TRG_GROUP_MEMBER_ONE_GROUP
-BEFORE INSERT ON AK_GROUP_MEMBER
-FOR EACH ROW
-BEGIN
+_ONE_GROUP_BODY = f"""
     DECLARE v_trip INT;
     SELECT TRIP_ID INTO v_trip FROM AK_GUEST_GROUP WHERE GROUP_ID = NEW.GROUP_ID;
     IF EXISTS (
@@ -92,14 +98,9 @@ BEGIN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = '{P409}Passenger is already in another group on this trip';
     END IF;
-END
 """
 
-OCCUPANT_IN_GROUP = f"""
-CREATE TRIGGER AK_TRG_OCCUPANCY_IN_GROUP
-BEFORE INSERT ON AK_CABIN_OCCUPANCY
-FOR EACH ROW
-BEGIN
+_OCCUPANT_IN_GROUP_BODY = f"""
     DECLARE v_group INT;
     SELECT GROUP_ID INTO v_group FROM AK_STATEROOM_BOOKING
         WHERE TRIP_ID = NEW.TRIP_ID AND STATEROOM_ID = NEW.STATEROOM_ID;
@@ -114,44 +115,34 @@ BEGIN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = '{P400}Passenger is not a member of the group that booked this cabin';
     END IF;
-END
 """
 
-BED_COUNT = f"""
-CREATE TRIGGER AK_TRG_OCCUPANCY_BED_COUNT
-BEFORE INSERT ON AK_CABIN_OCCUPANCY
-FOR EACH ROW
-BEGIN
+_BED_COUNT_BODY = f"""
     DECLARE v_age INT;
     DECLARE v_beds INT;
     DECLARE v_adults INT;
-    -- Age at trip start from the shared UDF (AK_FN_AGE_AT_TRIP_START, D-038) - the
-    -- single SQL source for this rule. The function derives the trip start itself
-    -- (AK_PASSENGER.DOB vs COALESCE(MIN(DEPARTURE_DATETIME), NOW())), so the inline
-    -- v_start lookup and the AK_PASSENGER join below are no longer needed.
+    -- Age at trip start from the shared UDF (AK_FN_AGE_AT_TRIP_START, D-038).
     SET v_age = AK_FN_AGE_AT_TRIP_START(NEW.PASSENGER_ID, NEW.TRIP_ID);
     IF v_age >= 5 THEN
         SELECT rt.NUM_BEDS INTO v_beds
             FROM AK_STATEROOM r
             JOIN AK_STATEROOM_TYPE rt ON rt.STATEROOM_TYPE_ID = r.STATEROOM_TYPE_ID
             WHERE r.STATEROOM_ID = NEW.STATEROOM_ID;
+        -- Exclude this row itself (so an UPDATE that only touches a non-key column doesn't
+        -- double-count the guest it is updating), then require room for one more adult.
         SELECT COUNT(*) INTO v_adults
             FROM AK_CABIN_OCCUPANCY o
             WHERE o.TRIP_ID = NEW.TRIP_ID AND o.STATEROOM_ID = NEW.STATEROOM_ID
+              AND o.PASSENGER_ID <> NEW.PASSENGER_ID
               AND AK_FN_AGE_AT_TRIP_START(o.PASSENGER_ID, NEW.TRIP_ID) >= 5;
         IF v_adults + 1 > v_beds THEN
             SIGNAL SQLSTATE '45000'
                 SET MESSAGE_TEXT = '{P409}Cabin bed count exceeded: too many guests aged 5+ for this cabin type';
         END IF;
     END IF;
-END
 """
 
-PACKAGE_AGE = f"""
-CREATE TRIGGER AK_TRG_PACKAGE_AGE
-BEFORE INSERT ON AK_PASSENGER_PACKAGE
-FOR EACH ROW
-BEGIN
+_PACKAGE_AGE_BODY = f"""
     DECLARE v_start DATETIME;
     DECLARE v_age INT;
     DECLARE v_min INT;
@@ -164,14 +155,9 @@ BEGIN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = '{P400}Passenger does not meet the minimum age for this package at the trip start date';
     END IF;
-END
 """
 
-ENT_GUEST_AGE = f"""
-CREATE TRIGGER AK_TRG_ENT_GUEST_AGE
-BEFORE INSERT ON AK_ENT_RESERVATION_GUEST
-FOR EACH ROW
-BEGIN
+_ENT_GUEST_AGE_BODY = f"""
     DECLARE v_start DATETIME;
     DECLARE v_age INT;
     DECLARE v_min INT;
@@ -191,35 +177,47 @@ BEGIN
                 SET MESSAGE_TEXT = '{P400}Guest does not meet the minimum age for this activity at the trip start date';
         END IF;
     END IF;
-END
 """
 
-CABIN_ON_SHIP = f"""
-CREATE TRIGGER AK_TRG_TRIPROOM_SHIP
-BEFORE INSERT ON AK_TRIP_STATEROOM
-FOR EACH ROW
-BEGIN
+_CABIN_ON_SHIP_BODY = f"""
     IF (SELECT SHIP_ID FROM AK_STATEROOM WHERE STATEROOM_ID = NEW.STATEROOM_ID)
        <> (SELECT SHIP_ID FROM AK_TRIP WHERE TRIP_ID = NEW.TRIP_ID) THEN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = '{P400}Cabin belongs to a different ship than this trip';
     END IF;
-END
 """
 
-# (trigger name, CREATE TRIGGER body). Order: the two AK_CABIN_OCCUPANCY triggers
-# both fire BEFORE INSERT; order between them is irrelevant (either rejects first).
-TRIGGERS = [
-    ("AK_TRG_STATEROOM_LOCK", _lock_trigger("AK_TRG_STATEROOM_LOCK", "AK_STATEROOM")),
-    ("AK_TRG_ENTUNIT_LOCK", _lock_trigger("AK_TRG_ENTUNIT_LOCK", "AK_ENTERTAINMENT_UNIT")),
-    ("AK_TRG_RESTAURANT_LOCK", _lock_trigger("AK_TRG_RESTAURANT_LOCK", "AK_RESTAURANT")),
-    ("AK_TRG_GROUP_MEMBER_ONE_GROUP", ONE_GROUP_PER_TRIP),
-    ("AK_TRG_OCCUPANCY_IN_GROUP", OCCUPANT_IN_GROUP),
-    ("AK_TRG_OCCUPANCY_BED_COUNT", BED_COUNT),
-    ("AK_TRG_PACKAGE_AGE", PACKAGE_AGE),
-    ("AK_TRG_ENT_GUEST_AGE", ENT_GUEST_AGE),
-    ("AK_TRG_TRIPROOM_SHIP", CABIN_ON_SHIP),
+# (base name, table, body). Each entry becomes a BEFORE INSERT trigger (original name) AND a
+# BEFORE UPDATE trigger (name + '_UPD'). Structure-lock tables are listed separately because
+# their shared body guards three tables.
+_LOCK_TABLES = [
+    ("AK_TRG_STATEROOM_LOCK", "AK_STATEROOM"),
+    ("AK_TRG_ENTUNIT_LOCK", "AK_ENTERTAINMENT_UNIT"),
+    ("AK_TRG_RESTAURANT_LOCK", "AK_RESTAURANT"),
 ]
+_RULES = [
+    ("AK_TRG_GROUP_MEMBER_ONE_GROUP", "AK_GROUP_MEMBER", _ONE_GROUP_BODY),
+    ("AK_TRG_OCCUPANCY_IN_GROUP", "AK_CABIN_OCCUPANCY", _OCCUPANT_IN_GROUP_BODY),
+    ("AK_TRG_OCCUPANCY_BED_COUNT", "AK_CABIN_OCCUPANCY", _BED_COUNT_BODY),
+    ("AK_TRG_PACKAGE_AGE", "AK_PASSENGER_PACKAGE", _PACKAGE_AGE_BODY),
+    ("AK_TRG_ENT_GUEST_AGE", "AK_ENT_RESERVATION_GUEST", _ENT_GUEST_AGE_BODY),
+    ("AK_TRG_TRIPROOM_SHIP", "AK_TRIP_STATEROOM", _CABIN_ON_SHIP_BODY),
+]
+
+
+def _all_triggers() -> list[tuple[str, str]]:
+    """(name, CREATE TRIGGER body) for every trigger, INSERT then its _UPD twin."""
+    out: list[tuple[str, str]] = []
+    for name, table in _LOCK_TABLES:
+        out.append((name, _trg(name, "INSERT", table, _LOCK_BODY)))
+        out.append((f"{name}_UPD", _trg(f"{name}_UPD", "UPDATE", table, _LOCK_BODY)))
+    for name, table, body in _RULES:
+        out.append((name, _trg(name, "INSERT", table, body)))
+        out.append((f"{name}_UPD", _trg(f"{name}_UPD", "UPDATE", table, body)))
+    return out
+
+
+TRIGGERS = _all_triggers()
 
 
 def up() -> None:

@@ -216,6 +216,18 @@ def wallet_refund(group_id: int, body: WalletChargeIn, staff: CurrentUser = Depe
     _assert_member(group_id, body.passenger_id)
     amount = Decimal(str(body.amount_usd))
     with db.transaction() as cur:
+        # A refund can't hand back more than the group has actually paid in, net of prior refunds.
+        cur.execute(
+            "SELECT PAYMENTS_TOTAL, REFUNDS_TOTAL FROM AK_V_GROUP_BALANCE WHERE GROUP_ID = %s",
+            (group_id,),
+        )
+        b = cur.fetchone() or {}
+        net_collected = Decimal(b.get("PAYMENTS_TOTAL") or 0) - Decimal(b.get("REFUNDS_TOTAL") or 0)
+        if amount > net_collected:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=f"Refund ${_money(amount):.2f} is more than the ${_money(net_collected):.2f} collected from this group.",
+            )
         w = _wallet_for_update(cur, body.passenger_id)
         new_balance = Decimal(w["BALANCE_USD"]) + amount
         audit.set_actor(staff, cur)  # staff issuing the refund (AK_PAYMENT audit trigger)

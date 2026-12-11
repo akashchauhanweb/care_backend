@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from utilities import audit, db, security
+from utilities.security import Password
 from utilities.rbac import CurrentUser, require_permission
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -265,7 +266,7 @@ def delete_package(package_id: int, _: CurrentUser = Depends(require_admin)):
 # =========================================================================== #
 class StaffCreateIn(BaseModel):
     username: str = Field(min_length=3, max_length=120)
-    password: str = Field(min_length=8)
+    password: Password
     first_name: str = Field(min_length=1, max_length=60)
     last_name: str = Field(min_length=1, max_length=60)
     permission_level: PermissionLevel

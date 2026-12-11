@@ -35,11 +35,18 @@ _log = logging.getLogger("care.db")
 def _ssl_context() -> ssl.SSLContext | None:
     if not settings.DB_SSL:
         return None
-    # Negotiate TLS to RDS. For the dev scaffold we don't verify the cert chain;
-    # TODO (prod): pin the Amazon RDS CA bundle and set verify_mode = CERT_REQUIRED.
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    if not settings.DB_SSL_VERIFY:
+        # Fallback: encrypted channel, but no certificate/hostname check.
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    # Verify the RDS server certificate against the pinned Amazon RDS CA bundle and check the
+    # hostname (PyMySQL passes DB_HOST as the TLS server_hostname). This is the real protection
+    # against a man-in-the-middle on the DB connection.
+    ctx = ssl.create_default_context(cafile=settings.DB_SSL_CA or None)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
     return ctx
 
 

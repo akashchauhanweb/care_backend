@@ -54,6 +54,11 @@ class Settings(BaseSettings):
     DB_USER: str
     DB_PASSWORD: str
     DB_SSL: bool = True
+    # Verify the RDS server certificate chain + hostname (prod-grade TLS), trusting the CA
+    # bundle at DB_SSL_CA (defaults to the bundled Amazon RDS global bundle). Set
+    # DB_SSL_VERIFY=false only to fall back to an unverified-but-encrypted channel.
+    DB_SSL_VERIFY: bool = True
+    DB_SSL_CA: str = str(Path(__file__).parent / "certs" / "rds-global-bundle.pem")
 
     # Auth
     JWT_SECRET: str

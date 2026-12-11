@@ -27,7 +27,7 @@ from enum import Enum
 
 import pymysql
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from services.booking_service import (
     EMAIL_PATTERN,
@@ -77,6 +77,16 @@ def passenger_lookup(email: str = Query(..., min_length=3, max_length=120), user
     }}
 
 
+@router.get("/booking/phone-check")
+def phone_check(phone: str = Query(..., min_length=3, max_length=20), user: CurrentUser = Depends(require_passenger)):
+    """Is this phone free for a brand-new companion? PHONE is UNIQUE on AK_PASSENGER, so a
+    new guest can't reuse one — this lets the UI say so while the booker is still typing,
+    instead of only at submit. Returns a boolean, never whose number it is."""
+    _passenger_id(user)  # must be a signed-in passenger
+    taken = db.query_one("SELECT 1 FROM AK_PASSENGER WHERE PHONE = %s", (phone.strip(),))
+    return {"success": True, "available": taken is None}
+
+
 # --------------------------------------------------------------------------- #
 # Book
 # --------------------------------------------------------------------------- #
@@ -97,10 +107,35 @@ class PaymentChoice(str, Enum):
     WALLET = "WALLET"
 
 
+class ExtraSelectionIn(BaseModel):
+    """An optional extra (a package or an activity) and which members of the party it is
+    for. Guests are named by their index in the party: 0 is the booker (lead), 1 is the
+    first companion, and so on — the same order as `companions`. This avoids re-resolving
+    emails and is unambiguous against the occupants the booking just created."""
+
+    guest_indexes: list[int] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_indexes(self) -> "ExtraSelectionIn":
+        if len(set(self.guest_indexes)) != len(self.guest_indexes):
+            raise ValueError("a guest appears more than once in guest_indexes")
+        return self
+
+
+class PackageSelectionIn(ExtraSelectionIn):
+    package_id: int
+
+
+class ReservationSelectionIn(ExtraSelectionIn):
+    entertainment_id: int
+
+
 class SelfBookingIn(BaseModel):
     trip_id: int
     stateroom_id: int
     companions: list[CompanionIn] = Field(default_factory=list)
+    packages: list[PackageSelectionIn] = Field(default_factory=list)
+    reservations: list[ReservationSelectionIn] = Field(default_factory=list)
     payment_method: PaymentChoice
 
 
@@ -222,9 +257,67 @@ def create_self_booking(body: SelfBookingIn, user: CurrentUser = Depends(require
             # 4. Book the cabin + seat everyone atomically (the §7 lock + bed/priced/membership rules).
             cur.callproc("AK_SP_BOOK_CABIN", (trip_id, stateroom_id, group_id, json.dumps(occupant_ids)))
 
-            # 5. Pay in full — same cabin formula as the §8 statement.
+            # 4b. Optional extras. Packages (AK_PASSENGER_PACKAGE) are per guest, whole-trip,
+            # and billed now; activity reservations (AK_ENT_RESERVATION + _GUEST) are free to
+            # reserve, any fee taken at check-in. A guest is named by party index (0 = lead),
+            # mapped to the occupants just seated. Age gates mirror the booking desk: §7 r6 for
+            # packages (MIN_AGE, else 5), each activity's own MIN_AGE. The UI blocks ineligible
+            # picks; these checks are the backstop.
+            n_occ = len(occupant_ids)
+            packages_total = Decimal(0)
+            for sel in body.packages:
+                cur.execute(
+                    "SELECT PACKAGE_NAME, MIN_AGE, PRICING_UNIT, PRICE_USD FROM AK_PACKAGE WHERE PACKAGE_ID = %s",
+                    (sel.package_id,),
+                )
+                pkg = cur.fetchone()
+                if not pkg:
+                    raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="A selected package is no longer available.")
+                min_age = pkg["MIN_AGE"] if pkg["MIN_AGE"] is not None else 5
+                line = Decimal(pkg["PRICE_USD"]) * (nights if pkg["PRICING_UNIT"] == "PER_NIGHT" else 1)
+                for i in sel.guest_indexes:
+                    if i < 0 or i >= n_occ:
+                        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="A package was selected for a guest who isn't on this booking.")
+                    if _age_on(occupant_dobs[i], ref) < min_age:
+                        raise HTTPException(
+                            status.HTTP_400_BAD_REQUEST,
+                            detail=f"A guest is under the minimum age ({min_age}) for the {pkg['PACKAGE_NAME']} package.",
+                        )
+                    cur.execute(
+                        "INSERT INTO AK_PASSENGER_PACKAGE (PASSENGER_ID, TRIP_ID, PACKAGE_ID, PURCHASE_DATE) VALUES (%s, %s, %s, CURDATE())",
+                        (occupant_ids[i], trip_id, sel.package_id),
+                    )
+                    packages_total += line
+
+            for sel in body.reservations:
+                cur.execute(
+                    "SELECT ENTERTAINMENT_NAME, MIN_AGE FROM AK_ENTERTAINMENT WHERE ENTERTAINMENT_ID = %s",
+                    (sel.entertainment_id,),
+                )
+                ent = cur.fetchone()
+                if not ent:
+                    raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="A selected activity is no longer available.")
+                cur.execute(
+                    "INSERT INTO AK_ENT_RESERVATION (GROUP_ID, ENTERTAINMENT_ID, RESERVATION_DATETIME) VALUES (%s, %s, NULL)",
+                    (group_id, sel.entertainment_id),
+                )
+                res_id = cur.lastrowid
+                for i in sel.guest_indexes:
+                    if i < 0 or i >= n_occ:
+                        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="An activity was reserved for a guest who isn't on this booking.")
+                    if ent["MIN_AGE"] is not None and _age_on(occupant_dobs[i], ref) < ent["MIN_AGE"]:
+                        raise HTTPException(
+                            status.HTTP_400_BAD_REQUEST,
+                            detail=f"A guest is under the minimum age ({ent['MIN_AGE']}) for {ent['ENTERTAINMENT_NAME']}.",
+                        )
+                    cur.execute(
+                        "INSERT INTO AK_ENT_RESERVATION_GUEST (RESERVATION_ID, PASSENGER_ID) VALUES (%s, %s)",
+                        (res_id, occupant_ids[i]),
+                    )
+
+            # 5. Pay in full — the §8 cabin formula plus any packages bought above.
             adults = sum(1 for d in occupant_dobs if _age_on(d, ref) >= 5)
-            amount = price * nights + extra * adults * nights
+            amount = price * nights + extra * adults * nights + packages_total
             audit.set_actor(user, cur)  # the guest paying (AK_PAYMENT audit trigger)
             if body.payment_method is PaymentChoice.WALLET:
                 w = _wallet_for_update(cur, lead_pid)
@@ -255,9 +348,15 @@ def create_self_booking(body: SelfBookingIn, user: CurrentUser = Depends(require
                 )
                 payment_id = cur.lastrowid
 
+            extras = []
+            if body.packages:
+                extras.append(f"{len(body.packages)} package(s)")
+            if body.reservations:
+                extras.append(f"{len(body.reservations)} reservation(s)")
+            extras_note = f", {', '.join(extras)}" if extras else ""
             audit.record(
                 "SELF_BOOKING", actor=user, target_type="GROUP", target_id=group_id,
-                details=f"self-booked cabin {stateroom_id} on trip {trip_id}, {len(occupant_ids)} guest(s), paid {_money(amount):.2f} by {body.payment_method.value.lower()}",
+                details=f"self-booked cabin {stateroom_id} on trip {trip_id}, {len(occupant_ids)} guest(s){extras_note}, paid {_money(amount):.2f} by {body.payment_method.value.lower()}",
                 cur=cur,
             )
     except pymysql.err.IntegrityError as e:

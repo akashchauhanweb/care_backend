@@ -126,7 +126,7 @@ def delete_trip(trip_id: int, _: CurrentUser = Depends(require_trips)):
     except pymysql.err.IntegrityError:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            detail="Trip has bookings; cannot delete",
+            detail="Trip is still referenced by bookings, groups, packages or reservations; remove those first.",
         )
     return {"success": True}
 

@@ -73,15 +73,28 @@ def get_current_user(authorization: str | None = Header(default=None)) -> Curren
     )
 
 
+def _assert_password_current(user: CurrentUser) -> None:
+    """Block an account that still owes a forced password change from doing real work.
+    The authorization gates below call this, but `get_current_user` itself does not — so
+    /auth/me and /auth/change-password stay reachable for the account to clear the flag."""
+    if user.must_change_password:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail="You must change your password before using the app.",
+        )
+
+
 def require_staff(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
     if user.account_type != "STAFF":
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Staff access required")
+    _assert_password_current(user)
     return user
 
 
 def require_passenger(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
     if user.account_type != "PASSENGER":
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Passenger access required")
+    _assert_password_current(user)
     return user
 
 
@@ -94,6 +107,7 @@ def require_permission(minimum: str):
                 status.HTTP_403_FORBIDDEN,
                 detail=f"Requires permission level {minimum} or higher",
             )
+        _assert_password_current(user)
         return user
 
     return dependency
