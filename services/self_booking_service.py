@@ -226,7 +226,7 @@ def create_self_booking(body: SelfBookingIn, user: CurrentUser = Depends(require
                 cur.execute(
                     """
                     SELECT 1 FROM AK_GROUP_MEMBER gm JOIN AK_GUEST_GROUP g ON g.GROUP_ID = gm.GROUP_ID
-                    WHERE g.TRIP_ID = %s AND gm.PASSENGER_ID = %s
+                    WHERE g.TRIP_ID = %s AND gm.PASSENGER_ID = %s AND g.STATUS <> 'CANCELLED'
                     """,
                     (trip_id, pid),
                 )

@@ -94,6 +94,9 @@ _ONE_GROUP_BODY = f"""
         WHERE g.TRIP_ID = v_trip
           AND gm.PASSENGER_ID = NEW.PASSENGER_ID
           AND gm.GROUP_ID <> NEW.GROUP_ID
+          -- A cancelled group's lingering members don't count: a guest whose booking
+          -- was cancelled can be re-booked on the same voyage (booking-cancel feature).
+          AND g.STATUS <> 'CANCELLED'
     ) THEN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = '{P409}Passenger is already in another group on this trip';

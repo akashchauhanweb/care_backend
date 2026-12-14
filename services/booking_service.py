@@ -13,7 +13,9 @@ Built in sub-steps; this module currently covers:
     - GET    /trips/{trip_id}/groups          groups on a trip
     - POST   /trips/{trip_id}/groups          create a group + initial members (one lead)
     - GET    /groups/{group_id}               group detail + members
-    - DELETE /groups/{group_id}               delete an unused group
+    - DELETE /groups/{group_id}               delete an unused (empty) group
+    - POST   /groups/{group_id}/cancel        cancel the booking (soft): release cabins,
+                                              clear extras, keep the record, optional refund
     - POST   /groups/{group_id}/members       add a member (joins as non-lead)
     - DELETE /groups/{group_id}/members/{pid} remove a member
     - PUT    /groups/{group_id}/lead          reassign the single group lead
@@ -162,6 +164,7 @@ def _assert_one_group_per_trip(trip_id: int, passenger_id: int, exclude_group_id
         FROM AK_GROUP_MEMBER gm
         JOIN AK_GUEST_GROUP g ON g.GROUP_ID = gm.GROUP_ID
         WHERE g.TRIP_ID = %s AND gm.PASSENGER_ID = %s AND gm.GROUP_ID <> %s
+          AND g.STATUS <> 'CANCELLED'
         """,
         (trip_id, passenger_id, exclude_group_id),
     )
@@ -421,7 +424,7 @@ def find_or_create_passenger(
 # =========================================================================== #
 def _get_group_or_404(group_id: int) -> dict:
     return _get_or_404(
-        "SELECT GROUP_ID, TRIP_ID, GROUP_NAME, GROUP_TYPE FROM AK_GUEST_GROUP WHERE GROUP_ID = %s",
+        "SELECT GROUP_ID, TRIP_ID, GROUP_NAME, GROUP_TYPE, STATUS FROM AK_GUEST_GROUP WHERE GROUP_ID = %s",
         (group_id,),
         "Group",
     )
@@ -575,6 +578,115 @@ def delete_group(group_id: int, _: CurrentUser = Depends(require_booking)):
             detail="Group has bookings, packages, reservations or payments; cannot delete",
         )
     return {"success": True}
+
+
+class CancelGroupIn(BaseModel):
+    # Whether to refund collected money to a wallet, and how much / to whom. amount 0 = cancel
+    # with no refund. refund_passenger_id is required when amount > 0 and must be a group member.
+    refund_passenger_id: int | None = None
+    refund_amount_usd: float = Field(default=0, ge=0)
+
+
+def cancel_group_core(cur, group_id: int, actor: CurrentUser,
+                      refund_passenger_id: int | None, refund_amount: Decimal) -> dict:
+    """Cancel a booking inside an open transaction: flag the group CANCELLED, release its
+    cabins (so they resell) and clear its packages + entertainment reservations, keeping the
+    group, its members and its payments as the record; optionally refund collected money to a
+    member's wallet. Shared by the staff and portal cancel endpoints. The caller has already
+    applied any surface-specific gate (staff: none; portal: lead-only + the 72-hour cut-off).
+
+    Deletes are child-first to respect the foreign keys; the group's AK_PAYMENT rows are never
+    deleted, so the refund cap (net collected) and the audit trail stay intact."""
+    cur.execute(
+        "SELECT GROUP_ID, TRIP_ID, STATUS FROM AK_GUEST_GROUP WHERE GROUP_ID = %s FOR UPDATE",
+        (group_id,),
+    )
+    group = cur.fetchone()
+    if not group:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Group not found")
+    if group["STATUS"] == "CANCELLED":
+        raise HTTPException(status.HTTP_409_CONFLICT, detail="This booking is already cancelled")
+    trip_id = group["TRIP_ID"]
+
+    # 1) Optional refund (before the deletes; it reads AK_PAYMENT, which we never delete).
+    payment_id = None
+    if refund_amount > 0:
+        if refund_passenger_id is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Choose a passenger to refund")
+        if not cur.execute(
+            "SELECT 1 FROM AK_GROUP_MEMBER WHERE GROUP_ID = %s AND PASSENGER_ID = %s",
+            (group_id, refund_passenger_id),
+        ):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="That passenger is not a member of this group")
+        # Lazy import: wallet_service imports booking_service at module load, so importing it at
+        # the top here would be a circular import.
+        from services import wallet_service
+        collected = wallet_service.net_collected(cur, group_id)
+        if refund_amount > collected:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail=f"Refund ${_money(refund_amount):.2f} is more than the ${_money(collected):.2f} collected from this group.",
+            )
+        payment_id, _bal = wallet_service.apply_wallet_refund(
+            cur, group_id, refund_passenger_id, refund_amount, actor, note="Booking cancellation refund"
+        )
+
+    # 2) Clear the group's entertainment reservations (guests first, then reservations).
+    cur.execute(
+        """
+        DELETE rg FROM AK_ENT_RESERVATION_GUEST rg
+        JOIN AK_ENT_RESERVATION r ON r.RESERVATION_ID = rg.RESERVATION_ID
+        WHERE r.GROUP_ID = %s
+        """,
+        (group_id,),
+    )
+    cur.execute("DELETE FROM AK_ENT_RESERVATION WHERE GROUP_ID = %s", (group_id,))
+
+    # 3) Clear the group members' packages on this trip (a member is in one group per trip).
+    cur.execute(
+        """
+        DELETE pp FROM AK_PASSENGER_PACKAGE pp
+        JOIN AK_GROUP_MEMBER gm ON gm.PASSENGER_ID = pp.PASSENGER_ID
+        WHERE gm.GROUP_ID = %s AND pp.TRIP_ID = %s
+        """,
+        (group_id, trip_id),
+    )
+
+    # 4) Release the cabins: occupancy first (it FKs the booking), then the bookings.
+    cur.execute(
+        """
+        DELETE o FROM AK_CABIN_OCCUPANCY o
+        JOIN AK_STATEROOM_BOOKING b ON b.TRIP_ID = o.TRIP_ID AND b.STATEROOM_ID = o.STATEROOM_ID
+        WHERE b.GROUP_ID = %s
+        """,
+        (group_id,),
+    )
+    cur.execute("DELETE FROM AK_STATEROOM_BOOKING WHERE GROUP_ID = %s", (group_id,))
+
+    # 5) Flag the group cancelled (kept as the record).
+    cur.execute(
+        "UPDATE AK_GUEST_GROUP SET STATUS = 'CANCELLED', CANCELLED_AT = NOW(), CANCELLED_BY = %s WHERE GROUP_ID = %s",
+        (actor.account_id, group_id),
+    )
+    detail = "cancelled booking"
+    if payment_id is not None:
+        detail += f", refunded ${_money(refund_amount):.2f} to passenger {refund_passenger_id}"
+    audit.record("BOOKING_CANCEL", actor=actor, target_type="GROUP", target_id=group_id,
+                 details=detail, cur=cur)
+    return {"success": True, "status": "CANCELLED", "refund_payment_id": payment_id}
+
+
+@router.post("/groups/{group_id}/cancel")
+@db.retry_on_deadlock()
+def cancel_group(group_id: int, body: CancelGroupIn, staff: CurrentUser = Depends(require_booking)):
+    """Staff cancel a booking: release its cabins and clear its extras, keep the record, and
+    optionally refund a full or partial amount to a chosen member's wallet. No date limit for
+    staff (the 72-hour cut-off applies only to a guest cancelling their own booking)."""
+    _get_group_or_404(group_id)
+    with db.transaction() as cur:
+        return cancel_group_core(
+            cur, group_id, staff, body.refund_passenger_id, Decimal(str(body.refund_amount_usd))
+        )
 
 
 @router.post("/groups/{group_id}/members", status_code=201)

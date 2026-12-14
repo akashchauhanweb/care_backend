@@ -208,6 +208,46 @@ def create_wallet_charge(group_id: int, body: WalletChargeIn, staff: CurrentUser
     return {"success": True, "request_id": request_id, "status": "PENDING"}
 
 
+def net_collected(cur, group_id: int) -> Decimal:
+    """What the group has actually paid in, net of prior refunds — the cap on any refund."""
+    cur.execute(
+        "SELECT PAYMENTS_TOTAL, REFUNDS_TOTAL FROM AK_V_GROUP_BALANCE WHERE GROUP_ID = %s",
+        (group_id,),
+    )
+    b = cur.fetchone() or {}
+    return Decimal(b.get("PAYMENTS_TOTAL") or 0) - Decimal(b.get("REFUNDS_TOTAL") or 0)
+
+
+def apply_wallet_refund(cur, group_id: int, passenger_id: int, amount: Decimal,
+                        actor: CurrentUser, note: str = "Refund to wallet") -> tuple[int, Decimal]:
+    """Write a REFUND straight back to a passenger's wallet inside an open transaction:
+    the REFUND payment row, the wallet credit, the ledger entry, a notification and the
+    audit record. The caller must have validated `amount` (e.g. against net_collected).
+    Returns (payment_id, new_balance). Shared by the staff/portal refund endpoints and by
+    booking cancellation, so the money path is written in exactly one place."""
+    w = _wallet_for_update(cur, passenger_id)
+    new_balance = Decimal(w["BALANCE_USD"]) + amount
+    audit.set_actor(actor, cur)  # whoever issues the refund (AK_PAYMENT audit trigger)
+    cur.execute(
+        "INSERT INTO AK_PAYMENT (GROUP_ID, PAYMENT_DATE, AMOUNT_USD, PAYMENT_METHOD, PAYMENT_TYPE) VALUES (%s, CURDATE(), %s, 'WALLET', 'REFUND')",
+        (group_id, amount),
+    )
+    payment_id = cur.lastrowid
+    cur.execute("UPDATE AK_WALLET SET BALANCE_USD = %s, UPDATED_AT = NOW() WHERE WALLET_ID = %s", (new_balance, w["WALLET_ID"]))
+    cur.execute(
+        """
+        INSERT INTO AK_WALLET_TXN (WALLET_ID, TXN_TYPE, AMOUNT_USD, BALANCE_AFTER_USD, RELATED_PAYMENT_ID, NOTE, CREATED_AT, CREATED_BY)
+        VALUES (%s, 'REFUND', %s, %s, %s, %s, NOW(), %s)
+        """,
+        (w["WALLET_ID"], amount, new_balance, payment_id, note, actor.account_id),
+    )
+    _notify(cur, _account_for_passenger(passenger_id), "WALLET_TOPUP",
+            "Refund to your wallet", f"${_money(amount):.2f} was refunded to your CARE Wallet.")
+    audit.record("WALLET_REFUND", actor=actor, target_type="GROUP", target_id=group_id,
+                 details=f"${_money(amount):.2f} refunded to passenger {passenger_id}", cur=cur)
+    return payment_id, new_balance
+
+
 @router.post("/groups/{group_id}/wallet-refund", status_code=201)
 @db.retry_on_deadlock()
 def wallet_refund(group_id: int, body: WalletChargeIn, staff: CurrentUser = Depends(require_booking)):
@@ -217,37 +257,13 @@ def wallet_refund(group_id: int, body: WalletChargeIn, staff: CurrentUser = Depe
     amount = Decimal(str(body.amount_usd))
     with db.transaction() as cur:
         # A refund can't hand back more than the group has actually paid in, net of prior refunds.
-        cur.execute(
-            "SELECT PAYMENTS_TOTAL, REFUNDS_TOTAL FROM AK_V_GROUP_BALANCE WHERE GROUP_ID = %s",
-            (group_id,),
-        )
-        b = cur.fetchone() or {}
-        net_collected = Decimal(b.get("PAYMENTS_TOTAL") or 0) - Decimal(b.get("REFUNDS_TOTAL") or 0)
-        if amount > net_collected:
+        collected = net_collected(cur, group_id)
+        if amount > collected:
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST,
-                detail=f"Refund ${_money(amount):.2f} is more than the ${_money(net_collected):.2f} collected from this group.",
+                detail=f"Refund ${_money(amount):.2f} is more than the ${_money(collected):.2f} collected from this group.",
             )
-        w = _wallet_for_update(cur, body.passenger_id)
-        new_balance = Decimal(w["BALANCE_USD"]) + amount
-        audit.set_actor(staff, cur)  # staff issuing the refund (AK_PAYMENT audit trigger)
-        cur.execute(
-            "INSERT INTO AK_PAYMENT (GROUP_ID, PAYMENT_DATE, AMOUNT_USD, PAYMENT_METHOD, PAYMENT_TYPE) VALUES (%s, CURDATE(), %s, 'WALLET', 'REFUND')",
-            (group_id, amount),
-        )
-        payment_id = cur.lastrowid
-        cur.execute("UPDATE AK_WALLET SET BALANCE_USD = %s, UPDATED_AT = NOW() WHERE WALLET_ID = %s", (new_balance, w["WALLET_ID"]))
-        cur.execute(
-            """
-            INSERT INTO AK_WALLET_TXN (WALLET_ID, TXN_TYPE, AMOUNT_USD, BALANCE_AFTER_USD, RELATED_PAYMENT_ID, NOTE, CREATED_AT, CREATED_BY)
-            VALUES (%s, 'REFUND', %s, %s, %s, %s, NOW(), %s)
-            """,
-            (w["WALLET_ID"], amount, new_balance, payment_id, "Refund to wallet", staff.account_id),
-        )
-        _notify(cur, _account_for_passenger(body.passenger_id), "WALLET_TOPUP",
-                "Refund to your wallet", f"${_money(amount):.2f} was refunded to your CARE Wallet.")
-        audit.record("WALLET_REFUND", actor=staff, target_type="GROUP", target_id=group_id,
-                     details=f"${_money(amount):.2f} refunded to passenger {body.passenger_id}", cur=cur)
+        payment_id, new_balance = apply_wallet_refund(cur, group_id, body.passenger_id, amount, staff)
     return {"success": True, "payment_id": payment_id, "balance_usd": _money(new_balance)}
 
 

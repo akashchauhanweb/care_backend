@@ -15,6 +15,8 @@ Password change is handled by POST /auth/change-password (all roles). Email is t
 username and a unique key, and name is identity, so neither is self-service here; staff
 or admin handle those. The group account is shared, so the whole group statement is shown.
 """
+from datetime import datetime, timedelta
+
 import pymysql
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -23,6 +25,7 @@ from services.booking_service import (
     _age_on,
     _trip_nights,
     _trip_start_date,
+    cancel_group_core,
     compute_group_statement,
 )
 from utilities import db
@@ -31,6 +34,10 @@ from utilities.rbac import CurrentUser, require_passenger
 router = APIRouter(prefix="/me", tags=["portal"])
 
 PHONE_PATTERN = r"^\+?[0-9 ()\-]{7,20}$"
+
+# A guest may cancel their own booking only this many hours before departure; inside the
+# window they are told to contact staff (staff can still cancel at any time).
+CANCEL_CUTOFF_HOURS = 72
 
 
 def _passenger_id(user: CurrentUser) -> int:
@@ -47,7 +54,7 @@ def _passenger_id(user: CurrentUser) -> int:
 def _my_group_on_trip(trip_id: int, passenger_id: int) -> dict:
     row = db.query_one(
         """
-        SELECT g.GROUP_ID, g.GROUP_NAME, gm.IS_LEAD
+        SELECT g.GROUP_ID, g.GROUP_NAME, g.STATUS, gm.IS_LEAD
         FROM AK_GROUP_MEMBER gm
         JOIN AK_GUEST_GROUP g ON g.GROUP_ID = gm.GROUP_ID
         WHERE g.TRIP_ID = %s AND gm.PASSENGER_ID = %s
@@ -123,7 +130,7 @@ def my_trips(user: CurrentUser = Depends(require_passenger)):
     # every other surface rather than re-deriving them here.
     rows = db.query(
         """
-        SELECT v.TRIP_ID, v.TRIP_NAME, v.SHIP_NAME, g.GROUP_ID, g.GROUP_NAME, gm.IS_LEAD,
+        SELECT v.TRIP_ID, v.TRIP_NAME, v.SHIP_NAME, g.GROUP_ID, g.GROUP_NAME, g.STATUS, gm.IS_LEAD,
                v.START_DT AS start_dt, v.END_DT AS end_dt, v.NIGHTS AS nights,
                v.START_PORT_NAME AS start_port, v.END_PORT_NAME AS end_port
         FROM AK_GROUP_MEMBER gm
@@ -314,6 +321,7 @@ def my_trip(trip_id: int, user: CurrentUser = Depends(require_passenger)):
                 "group_id": group_id,
                 "group_name": group["GROUP_NAME"],
                 "is_lead": group["IS_LEAD"] == "T",
+                "status": group["STATUS"],
                 "guest_count": guest_count,
                 "lead_name": lead_name,
             },
@@ -327,3 +335,37 @@ def my_trip(trip_id: int, user: CurrentUser = Depends(require_passenger)):
             "account": compute_group_statement(group_id),
         },
     }
+
+
+@router.post("/trips/{trip_id}/cancel")
+def cancel_my_trip(trip_id: int, user: CurrentUser = Depends(require_passenger)):
+    """A guest cancels their own booking. Only the group lead may do this, and only more than
+    72 hours before departure (inside that window they are told to contact staff). The full
+    amount collected from the group is refunded to the lead's own wallet. Everything else works
+    exactly like a staff cancel (cabins released, extras cleared, group kept as the record)."""
+    pid = _passenger_id(user)
+    group = _my_group_on_trip(trip_id, pid)
+    if group["IS_LEAD"] != "T":
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail="Only the lead guest can cancel this booking.",
+        )
+
+    # 72-hour cut-off, measured from the voyage's first departure.
+    start = db.query_one(
+        "SELECT MIN(DEPARTURE_DATETIME) AS start_dt FROM AK_TRIP_SEGMENT WHERE TRIP_ID = %s",
+        (trip_id,),
+    )
+    start_dt = start["start_dt"] if start else None
+    if start_dt is not None and start_dt <= datetime.now() + timedelta(hours=CANCEL_CUTOFF_HOURS):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="Bookings can't be cancelled within 72 hours of departure. Please contact staff.",
+        )
+
+    group_id = group["GROUP_ID"]
+    from services import wallet_service  # lazy: wallet_service imports booking_service
+    with db.transaction() as cur:
+        collected = wallet_service.net_collected(cur, group_id)
+        # Lead cancel always refunds the full collected amount to the lead's own wallet.
+        return cancel_group_core(cur, group_id, user, pid, collected)
